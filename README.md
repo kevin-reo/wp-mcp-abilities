@@ -59,7 +59,7 @@ Support **conditionnel** : sans ACF, le connecteur ignore simplement les champs 
 
 Le retour des écritures inclut `fields_applied` (liste des champs appliqués). Les valeurs suivent les **formats de retour ACF** configurés sur le site (un champ image réglé sur « ID » renvoie un ID, sur « array » un tableau avec l'URL, etc.).
 
-## Les 16 abilities
+## Les 20 abilities
 
 Préfixe / catégorie neutre : **`site`** — identique sur tous les sites.
 
@@ -69,6 +69,8 @@ Préfixe / catégorie neutre : **`site`** — identique sur tous les sites.
 | `site/get-recent-posts` | lecture | Derniers contenus d'un type (filtre statut, 1–50) |
 | `site/search-posts` | lecture | Recherche plein texte, filtrable par type (`any` par défaut) et par statut (`post_status` : publié par défaut, non publics réservés au rôle admin) |
 | `site/get-post` | lecture | Détail d'un contenu par ID ou slug (contenu complet + `fields` ACF si actifs) |
+| `site/list-post-revisions` | lecture | **Révisions** d'un contenu — historique des versions, lecture seule, droit d'édition requis (admin) |
+| `site/get-post-revision` | lecture | Détail d'une **révision** par ID (lecture seule, contenu complet), droit d'édition requis |
 | `site/get-media` | lecture | Médiathèque : URL, mime, dimensions, alt, légende, taille (pagination) |
 | `site/upload-media` | écriture | Import d'un média : base64 (`data` + `filename`) ou URL distante (`url`, sideload serveur) — respecte les mimes autorisés et la taille max du site |
 | `site/delete-media` | écriture | Suppression d'un média — **refusée** si l'ID n'est pas un média ; corbeille si activée, sinon définitive (`force=true` pour forcer) |
@@ -105,6 +107,7 @@ Hérités de l'incident v3 (un agent avait supprimé des contenus du mauvais typ
 - `site/delete-term` refuse la suppression d'un terme encore assigné à des contenus (`force=true` pour forcer).
 - `site/delete-media` refuse tout ID qui n'est pas un média (`attachment`) : impossible de supprimer un contenu via l'outil média.
 - Écriture des champs ACF : liste blanche stricte — seuls les champs déclarés pour le type/la taxonomie sont acceptés, validation avant toute écriture.
+- **Révisions** : `site/list-post-revisions` et `site/get-post-revision` (lecture seule, droit d'édition requis). Permet de relire l'historique d'un contenu pour re-publier une version antérieure **via un `update-post` explicite** — aucun rollback automatique. Disponibilité = support `revisions` du post type (souvent désactivé dans ACF via *Advanced → Revisions*).
 - Contenus non publiés **réservés au rôle admin** (filtre `wma_nonpublic_roles`) : lecture (`get-post`), listing (`get-recent-posts`), recherche (`search-posts` via `post_status`) et écriture (`update-post`, `delete-post`, `set-post-terms`) d'une cible non publiée — les capabilities `edit_posts`/`edit_post` d'un éditeur ne suffisent plus via le connecteur.
 - Publication directe refusée sans la capability dédiée au type (`publish_posts`) ; création en `draft` par défaut.
 - `parent_id` uniquement pour les types **hiérarchiques** (parent de même type requis) ; `menu_order` ignoré sur les types non concernés.
@@ -298,7 +301,7 @@ Contrôle indépendant du client avec curl (attendu : `200`) : `curl -u "identif
 wp-mcp-abilities/
 ├── .gitignore                 ← exclut les références locales
 ├── README.md                 ← ce fichier
-└── wp-mcp-abilities.php      ← connecteur générique v5.7.1 (à déployer)
+└── wp-mcp-abilities.php      ← connecteur générique v5.8 (à déployer)
 ```
 
 ## Historique
@@ -320,6 +323,7 @@ wp-mcp-abilities/
 | **v5.6.2** | `wp-mcp-abilities.php` | **Fix détection des types non publics** : « show_ui » seul était trop étroit — CF7 enregistre son type sans `show_ui` ni `show_in_menu` et restait invisible. Tout type non public est exposé aux comptes autorisés SAUF exclusion explicite des types techniques (révisions, menus, `custom_css`, customizer, FSE, RGPD, `acf-field`) ; `wpcf7_contact_form` **et** `flamingo_contact`/`flamingo_inbound` (messages reçus) deviennent lisibles/éditables par l'admin via le connecteur (filtre `wma_nonpublic_post_types` pour ajuster) |
 | **v5.7** | `wp-mcp-abilities.php` | **Post meta brute (admin-only)** : + `site/get-post-meta` (lecture, filtre optionnel par clés) et `site/update-post-meta` (création/remplacement, `null` = suppression) — réglages de plugins stockés en méta enfin accessibles (messages de confirmation CF7 `_messages`, mails `_mail`…) ; permission = comptes autorisés aux contenus non publics, clés internes du cœur refusées (filtre `wma_protected_post_meta_keys`) |
 | **v5.7.1** | `wp-mcp-abilities.php` | Fix `get-post-meta` : la méta structurée (tableaux sérialisés — CF7 `_messages`, `_mail`…) est explicitement désérialisée (`maybe_unserialize`) — l'appel interne à clé vide rendait des chaînes sérialisées brutes |
+| **v5.8** | `wp-mcp-abilities.php` | + **historique des versions** : `site/list-post-revisions` (liste des révisions avec date/auteur/extrait/length/is_autosave, paramètre `enabled`, `posts_per_page`/`order`) et `site/get-post-revision` (détail complet d'une révision par ID) — lecture seule, `edit_post` requis, pas de rollback automatique ; availability dépend du support `revisions` du post type |
 
 ## Licence
 

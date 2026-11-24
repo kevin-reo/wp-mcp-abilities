@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP MCP Abilities
  * Description: Connecteur MCP générique pour sites WordPress (ACF). Expose des tools WordPress (Abilities API) via MCP (plugin mcp-adapter) pour les agents IA (n8n, Claude, cptr, etc.). Un seul fichier, identique sur tous les sites : les types de contenus, taxonomies et descriptions sont découverts dynamiquement — aucune configuration par site.
- * Version:     5.7.1
+ * Version:     5.8.0
  * Author:      krikrak
  * License:     GPL-2.0-or-later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -16,11 +16,17 @@
  * Catégorie / préfixe des abilities : « site » — neutre, identique sur tous
  * les sites (renommable via le filtre wma_category en cas de collision).
  *
- * Abilities exposées (18) :
+ * Abilities exposées (20) :
  *  - site/list-post-types   (lecture)  Types de contenus détectés (types publics +, pour les comptes autorisés, types non publics « non_public ») : labels, descriptions (ACF), compteurs, taxonomies, champs ACF (inventaire).
  *  - site/get-recent-posts  (lecture)  Derniers contenus (inclut type + type_label).
  *  - site/search-posts      (lecture)  Recherche plein texte (multi-types, filtrable par type).
  *  - site/get-post          (lecture)  Détail d'un contenu par ID ou slug (+ champs ACF si actifs).
+ *  - site/list-post-revisions  (lecture)  Liste les versions (révisions) d'un contenu — lecture seule, droit d'édition requis.
+ *  - site/get-post-revision   (lecture)  Détail d'une version (révision) par son ID — lecture seule, droit d'édition requis.
+ *  - site/list-post-revisions  (lecture)  Liste les versions (révisions) d'un contenu — lecture seule,
+ *                                         droit d'édition requis (edit_post).
+ *  - site/get-post-revision    (lecture)  Détail d'une version (révision) par son ID —
+ *                                         lecture seule, droit d'édition requis.
  *  - site/get-media         (lecture)  Médiathèque : URL, mime, dimensions, alt, etc.
  *  - site/upload-media       (écriture) Import d'un média : base64 (+ filename) ou URL distante (sideload).
  *  - site/delete-media       (écriture) Suppression d'un média — refusée si l'ID n'est pas un média (garde-fou).
@@ -124,6 +130,8 @@
  *  - publication directe refusée sans la capability dédiée au type (draft par défaut) ;
  *  - site/create-post & update-post : parent_id uniquement pour les types
  *    hiérarchiques (même type requis) ; les types SANS éditeur (supports sans
+ *  - révisions : données internes d'édition (list-post-revisions, get-post-revision) —
+ *    lecture seule, edit_post requis, pas de rollback automatique ;
  *    « editor ») stockent automatiquement « content » dans l'extrait.
  *
  * HISTORIQUE :
@@ -217,6 +225,9 @@
  *                  (filtre wma_protected_post_meta_keys), valeur null =
  *                  suppression de la clé.
  *  - v5.7.1      : fix get-post-meta — get_post_meta( $id, '', false ) rend
+ *  - v5.8.0      : + site/list-post-revisions + site/get-post-revision (révisions d'un
+ *                  contenu — lecture seule, edit permission requise, pas de rollback
+ *                  automatique).
  *                  les valeurs brutes : la méta structurée (tableaux
  *                  sérialisés : CF7 « _messages », « _mail »…) est désormais
  *                  désérialisée explicitement (maybe_unserialize) — elle
@@ -228,7 +239,7 @@ defined( 'ABSPATH' ) || exit;
 if ( defined( 'WMA_VERSION' ) ) {
 	return; // Déjà chargé : une seconde copie de ce fichier s'arrête ici.
 }
-define( 'WMA_VERSION', '5.7.1' );
+define( 'WMA_VERSION', '5.8.0' );
 
 /* -------------------------------------------------------------------------
  * Découverte automatique
@@ -1378,6 +1389,166 @@ add_action( 'wp_abilities_api_init', static function () {
 				return is_user_logged_in() && current_user_can( 'read' );
 			},
 			'execute_callback'    => 'wma_exec_get_post',
+			'meta'                => $meta_public( true ),
+		)
+	);
+
+
+
+	/* ---------- Ability : site/list-post-revisions (lecture) ---------- */
+
+	wp_register_ability(
+		$prefix . '/list-post-revisions',
+		array(
+			'label'               => 'List Post Revisions',
+			'description'         => 'List the saved versions (revisions) of a content item, newest first. READ-ONLY (no rollback). Returns an empty list when revisions are disabled for the post type (post_type_supports("post_type", "revisions")). Requires edit permission on the content. Use site/get-post-revision to read the full content of one version. Republishing an old version stays manual (site/update-post) after an explicit human or agent decision.',
+			'category'            => $prefix,
+			'input_schema'        => array(
+				'type'       => 'object',
+				'properties' => array(
+					'post_id'   => array(
+						'type'        => 'integer',
+						'description' => 'ID of the content whose revisions to list.',
+					),
+					'post_type' => array(
+						'type'        => 'string',
+						'enum'        => $post_types,
+						'description' => 'Optional safety check: expected content type of the parent. ' . wma_types_description(),
+					),
+					'limit'     => array(
+						'type'        => 'integer',
+						'minimum'     => 1,
+						'maximum'     => 50,
+						'default'     => 20,
+						'description' => 'Max revisions to list (1-50, default 20).',
+					),
+					'order'     => array(
+						'type'        => 'string',
+						'enum'        => array( 'DESC', 'ASC' ),
+						'default'     => 'DESC',
+						'description' => 'Sort order by revision date (default DESC).',
+					),
+				),
+				'required'   => array( 'post_id' ),
+			),
+			'output_schema'       => array(
+				'type'       => 'object',
+				'properties' => array(
+					'post_id'   => array( 'type' => 'integer' ),
+					'type'      => array( 'type' => 'string' ),
+					'enabled'   => array( 'type' => 'boolean', 'description' => 'true if the post type supports revisions.' ),
+					'count'     => array( 'type' => 'integer' ),
+					'revisions' => array(
+						'type'  => 'array',
+						'items' => array(
+							'type'       => 'object',
+							'properties' => array(
+								'id'          => array( 'type' => 'integer' ),
+								'parent_id'   => array( 'type' => 'integer' ),
+								'date'        => array( 'type' => 'string', 'description' => 'ISO 8601 — date of the revision (post_modified).' ),
+								'author'      => array( 'type' => 'string' ),
+								'title'       => array( 'type' => 'string' ),
+								'excerpt'     => array( 'type' => 'string' ),
+								'length'      => array( 'type' => 'integer' ),
+								'is_autosave' => array( 'type' => 'boolean' ),
+							),
+							'required'   => array( 'id', 'parent_id', 'date' ),
+						),
+					),
+				),
+				'required'   => array( 'post_id', 'type', 'enabled', 'count', 'revisions' ),
+			),
+			'permission_callback' => static function ( $input = array() ) {
+				if ( ! is_user_logged_in() ) {
+					return false;
+				}
+				$post = get_post( absint( $input['post_id'] ?? 0 ) );
+				if ( ! $post ) {
+					return false;
+				}
+				if ( ! empty( $input['post_type'] ) && (string) $input['post_type'] !== $post->post_type ) {
+					return false;
+				}
+				if ( ! wma_can_access_nonpublic() ) {
+					return false;
+				}
+				return current_user_can( 'edit_post', $post->ID );
+			},
+			'execute_callback'    => 'wma_exec_list_post_revisions',
+			'meta'                => $meta_public( true ),
+		)
+	);
+
+	/* ---------- Ability : site/get-post-revision (lecture) ---------- */
+
+	wp_register_ability(
+		$prefix . '/get-post-revision',
+		array(
+			'label'               => 'Get Post Revision',
+			'description'         => 'Retrieve the FULL content of one specific revision of a content item, by its revision ID. READ-ONLY — republishing an old version is done explicitly via site/update-post after reading the revision, never automatically. Requires edit permission on the parent content. Revision IDs come from site/list-post-revisions.',
+			'category'            => $prefix,
+			'input_schema'        => array(
+				'type'       => 'object',
+				'properties' => array(
+					'revision_id' => array(
+						'type'        => 'integer',
+						'description' => 'ID of the revision (from site/list-post-revisions).',
+					),
+					'parent_id'   => array(
+						'type'        => 'integer',
+						'description' => 'Optional safety check: the revision must belong to this content ID.',
+					),
+					'post_type'   => array(
+						'type'        => 'string',
+						'enum'        => $post_types,
+						'description' => 'Optional safety check: expected content type of the parent. ' . wma_types_description(),
+					),
+				),
+				'required'   => array( 'revision_id' ),
+			),
+			'output_schema'       => array(
+				'type'       => 'object',
+				'properties' => array(
+					'revision_id' => array( 'type' => 'integer' ),
+					'parent_id'   => array( 'type' => 'integer' ),
+					'type'        => array( 'type' => 'string' ),
+					'title'       => array( 'type' => 'string' ),
+					'excerpt'     => array( 'type' => 'string' ),
+					'content'     => array( 'type' => 'string' ),
+					'date'        => array( 'type' => 'string', 'description' => 'ISO 8601 — date of the revision (post_modified).' ),
+					'author'      => array( 'type' => 'string' ),
+					'is_autosave' => array( 'type' => 'boolean' ),
+				),
+				'required'   => array( 'revision_id', 'parent_id', 'content' ),
+			),
+			'permission_callback' => static function ( $input = array() ) {
+				if ( ! is_user_logged_in() ) {
+					return false;
+				}
+				$rev = get_post( absint( $input['revision_id'] ?? 0 ) );
+				if ( ! $rev || ! wp_is_post_revision( $rev ) ) {
+					return false;
+				}
+				$parent_id = (int) $rev->post_parent;
+				if ( $parent_id < 1 ) {
+					return false;
+				}
+				if ( ! empty( $input['parent_id'] ) && (int) $input['parent_id'] !== $parent_id ) {
+					return false;
+				}
+				$parent = get_post( $parent_id );
+				if ( ! $parent ) {
+					return false;
+				}
+				if ( ! empty( $input['post_type'] ) && (string) $input['post_type'] !== $parent->post_type ) {
+					return false;
+				}
+				if ( ! wma_can_access_nonpublic() ) {
+					return false;
+				}
+				return current_user_can( 'edit_post', $parent_id );
+			},
+			'execute_callback'    => 'wma_exec_get_post_revision',
 			'meta'                => $meta_public( true ),
 		)
 	);
@@ -2569,6 +2740,162 @@ function wma_exec_get_post( $input = array() ) {
 
 	return array( 'post' => $formatted );
 }
+
+
+/**
+ * site/list-post-revisions — liste les versions (révisions) d'un contenu.
+ *
+ * Lecture seule. Permission : droit d'édition sur le contenu (données
+ * internes d'édition).
+ *
+ * @param array $input {post_id, post_type?, limit?, order?}.
+ * @return array|WP_Error
+ */
+function wma_exec_list_post_revisions( $input = array() ) {
+	$post_id = absint( $input['post_id'] ?? 0 );
+	$post    = get_post( $post_id );
+
+	if ( ! $post ) {
+		return new WP_Error( 'wma_post_not_found', "Post {$post_id} not found." );
+	}
+
+	$expected = (string) ( $input['post_type'] ?? '' );
+	if ( '' !== $expected && $expected !== $post->post_type ) {
+		return new WP_Error(
+			'wma_type_mismatch',
+			sprintf(
+				'post %1$d ("%2$s") is of type "%3$s" (%4$s), not "%5$s".',
+				$post_id,
+				get_the_title( $post ),
+				$post->post_type,
+				wma_type_label( $post->post_type ),
+				$expected
+			)
+		);
+	}
+
+	if ( ! wma_can_access_nonpublic() ) {
+		return new WP_Error( 'wma_post_forbidden', 'Listing revisions requires elevated access.' );
+	}
+
+	if ( ! current_user_can( 'edit_post', $post->ID ) ) {
+		return new WP_Error( 'wma_post_forbidden', 'Listing revisions requires edit permission on this content.' );
+	}
+
+	$enabled   = post_type_supports( $post->post_type, 'revisions' );
+	$limit     = min( 50, max( 1, (int) ( $input['limit'] ?? 20 ) ) );
+	$order     = 'ASC' === strtoupper( (string) ( $input['order'] ?? 'DESC' ) ) ? 'ASC' : 'DESC';
+	$revisions = array();
+
+	if ( $enabled ) {
+		$revisions = wp_get_post_revisions(
+			$post->ID,
+			array(
+				'order'          => $order,
+				'orderby'        => 'date',
+				'posts_per_page' => $limit,
+			)
+		);
+	}
+
+	$out = array();
+	foreach ( $revisions as $rev ) {
+		$out[] = array(
+			'id'          => (int) $rev->ID,
+			'parent_id'   => (int) $rev->post_parent,
+			'date'        => $rev->post_modified ? (string) mysql2date( 'c', $rev->post_modified ) : '',
+			'author'      => (string) get_the_author_meta( 'display_name', (int) $rev->post_author ),
+			'title'       => (string) $rev->post_title,
+			'excerpt'     => (string) wp_trim_words( wp_strip_all_tags(
+				$rev->post_excerpt ? $rev->post_excerpt : $rev->post_content
+			), 30, '…' ),
+			'length'      => (int) strlen( (string) $rev->post_content ),
+			'is_autosave' => false !== wp_is_post_autosave( $rev->ID ),
+		);
+	}
+
+	return array(
+		'post_id'       => (int) $post->ID,
+		'type'          => (string) $post->post_type,
+		'enabled'       => $enabled,
+		'count'         => count( $out ),
+		'revisions'     => $out,
+	);
+}
+
+/**
+ * site/get-post-revision — détail complet d'une version (révision).
+ *
+ * Lecture seule. Ne modifie rien : publier une ancienne version se fait
+ * explicitement via site/update-post après lecture de la révision.
+ *
+ * @param array $input {revision_id, parent_id?, post_type?}.
+ * @return array|WP_Error
+ */
+function wma_exec_get_post_revision( $input = array() ) {
+	$rev_id = absint( $input['revision_id'] ?? 0 );
+	$rev    = get_post( $rev_id );
+
+	if ( ! $rev || ! wp_is_post_revision( $rev ) ) {
+		return new WP_Error( 'wma_revision_not_found', "Revision {$rev_id} not found." );
+	}
+
+	$parent_id = (int) $rev->post_parent;
+
+	if ( $parent_id < 1 ) {
+		return new WP_Error( 'wma_revision_not_found', "Revision {$rev_id} has no parent content." );
+	}
+
+	if ( ! empty( $input['parent_id'] ) && (int) $input['parent_id'] !== $parent_id ) {
+		return new WP_Error(
+			'wma_revision_parent_mismatch',
+			sprintf( 'Revision %1$d does not belong to content %2$d (it belongs to %3$d).', $rev_id, (int) $input['parent_id'], $parent_id )
+		);
+	}
+
+	$parent = get_post( $parent_id );
+
+	if ( ! $parent ) {
+		return new WP_Error( 'wma_revision_parent_mismatch', 'Parent content ' . $parent_id . ' not found.' );
+	}
+
+	$expected_type = (string) ( $input['post_type'] ?? '' );
+	if ( '' !== $expected_type && $expected_type !== $parent->post_type ) {
+		return new WP_Error(
+			'wma_type_mismatch',
+			sprintf(
+				'parent post %1$d ("%2$s") is of type "%3$s" (%4$s), not "%5$s".',
+				$parent_id,
+				get_the_title( $parent ),
+				$parent->post_type,
+				wma_type_label( $parent->post_type ),
+				$expected_type
+			)
+		);
+	}
+
+	if ( ! wma_can_access_nonpublic() ) {
+		return new WP_Error( 'wma_revision_forbidden', 'Reading revisions requires elevated access.' );
+	}
+
+	if ( ! current_user_can( 'edit_post', $parent_id ) ) {
+		return new WP_Error( 'wma_revision_forbidden', 'Reading this revision requires edit permission on its parent content.' );
+	}
+
+	return array(
+		'revision_id' => (int) $rev->ID,
+		'parent_id'   => $parent_id,
+		'type'        => (string) $parent->post_type,
+		'title'       => (string) $rev->post_title,
+		'excerpt'     => (string) $rev->post_excerpt,
+		'content'     => (string) $rev->post_content,
+		'date'        => $rev->post_modified ? (string) mysql2date( 'c', $rev->post_modified ) : '',
+		'author'      => (string) get_the_author_meta( 'display_name', (int) $rev->post_author ),
+		'is_autosave' => false !== wp_is_post_autosave( $rev->ID ),
+	);
+}
+
+
 
 /**
  * site/create-post — crée un contenu (draft par défaut).
