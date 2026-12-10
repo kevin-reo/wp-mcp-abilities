@@ -59,7 +59,7 @@ Support **conditionnel** : sans ACF, le connecteur ignore simplement les champs 
 
 Le retour des écritures inclut `fields_applied` (liste des champs appliqués). Les valeurs suivent les **formats de retour ACF** configurés sur le site (un champ image réglé sur « ID » renvoie un ID, sur « array » un tableau avec l'URL, etc.).
 
-## Les 23 abilities
+## Les 24 abilities
 
 Préfixe / catégorie neutre : **`site`** — identique sur tous les sites.
 
@@ -81,6 +81,7 @@ Préfixe / catégorie neutre : **`site`** — identique sur tous les sites.
 | `site/list-terms` | lecture | Termes d'une taxonomie publique (recherche + pagination) — `include_fields=true` pour les valeurs ACF de chaque terme |
 | `site/create-post` | écriture | Création de contenu — `draft` par défaut, `parent_id`/`menu_order` pour les types hiérarchiques, `fields` pour les champs ACF, `lang`/`translations` pour Polylang (voir plus bas) |
 | `site/update-post` | écriture | Mise à jour (title, content, status, slug, excerpt, parent_id, menu_order, `fields` ACF, `lang`/`translations` Polylang) |
+| `site/update-post-block` | écriture | Mise à jour partielle d'un bloc Gutenberg par chemin (`path`, dry-run par défaut, hash obligatoire — attrs/content/replace_text) |
 | `site/delete-post` | écriture | Suppression — `post_type` **REQUIS** (garde-fou anti-confusion) |
 | `site/set-post-terms` | écriture | Assignation de termes (par IDs ou noms, ajout ou remplacement) |
 | `site/get-post-meta` | lecture | Post meta brute d'un contenu, réglages de plugins inclus (CF7 `_messages`, `_mail`…) — **admin uniquement** |
@@ -328,6 +329,7 @@ wp-mcp-abilities/
 | **v5.7.1** | `wp-mcp-abilities.php` | Fix `get-post-meta` : la méta structurée (tableaux sérialisés — CF7 `_messages`, `_mail`…) est explicitement désérialisée (`maybe_unserialize`) — l'appel interne à clé vide rendait des chaînes sérialisées brutes |
 | **v5.8** | `wp-mcp-abilities.php` | + **historique des versions** : `site/list-post-revisions` (liste des révisions avec date/auteur/extrait/length/is_autosave, paramètre `enabled`, `posts_per_page`/`order`) et `site/get-post-revision` (détail complet d'une révision par ID) — lecture seule, `edit_post` requis, pas de rollback automatique ; availability dépend du support `revisions` du post type |
 | **v5.9.0** | `wp-mcp-abilities.php` | + **lecture partielle du contenu** sans relire tout le document : `site/get-post-blocks` (arbre Gutenberg indexé, path stable, aperçu texte/HTML, count descendants, tronqué si besoin), `site/search-post-content` (recherche `blocks` ou `raw` avec offsets/contexte), `site/get-post-content-window` (tranche par offset ou par ancre) — tous en lecture seule pour un lecteur connecté (les contenus non publiés restent réservés à l'admin)
+| **v5.9.1** | `wp-mcp-abilities.php` | + **écriture partielle par bloc** : `site/update-post-block` (cible par `path`, `attrs`/`content`/`replace_text`, `expected_content_hash` obligatoire, dry-run par défaut, `confirm=true` pour appliquer) — verrou anti-écrasement concurrent et `replace_text` exactement une occurrence
 
 ## Licence
 
