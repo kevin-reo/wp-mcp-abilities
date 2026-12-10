@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP MCP Abilities
  * Description: Connecteur MCP générique pour sites WordPress (ACF). Expose des tools WordPress (Abilities API) via MCP (plugin mcp-adapter) pour les agents IA (n8n, Claude, cptr, etc.). Un seul fichier, identique sur tous les sites : les types de contenus, taxonomies et descriptions sont découverts dynamiquement — aucune configuration par site.
- * Version:     5.9.0
+ * Version:     5.9.1
  * Author:      krikrak
  * License:     GPL-2.0-or-later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -16,7 +16,7 @@
  * Catégorie / préfixe des abilities : « site » — neutre, identique sur tous
  * les sites (renommable via le filtre wma_category en cas de collision).
  *
- * Abilities exposées (23) :
+ * Abilities exposées (24) :
  *  - site/list-post-types   (lecture)  Types de contenus détectés (types publics +, pour les comptes autorisés, types non publics « non_public ») : labels, descriptions (ACF), compteurs, taxonomies, champs ACF (inventaire).
  *  - site/get-recent-posts  (lecture)  Derniers contenus (inclut type + type_label).
  *  - site/search-posts      (lecture)  Recherche plein texte (multi-types, filtrable par type).
@@ -34,6 +34,7 @@
  *  - site/list-terms        (lecture)  Termes d'une taxonomie publique (recherche + pagination).
  *  - site/create-post       (écriture) Création de contenu (draft par défaut).
  *  - site/update-post       (écriture) Mise à jour (vérification optionnelle du type).
+ *  - site/update-post-block (écriture) Mise à jour partielle d'un bloc Gutenberg par chemin (dry-run par défaut).
  *  - site/delete-post       (écriture) Suppression — post_type REQUIS (garde-fou anti-confusion).
  *  - site/set-post-terms    (écriture) Assignation de termes à un contenu.
  *  - site/get-post-meta      (lecture)  Post meta brute d'un contenu (admin) — réglages de plugins (CF7…).
@@ -234,6 +235,9 @@
  *                  sérialisés : CF7 « _messages », « _mail »…) est désormais
  *                  désérialisée explicitement (maybe_unserialize) — elle
  *                  arrivait sous forme de chaîne sérialisée.
+ *  - v5.9.1      : + site/update-post-block (première écriture par bloc :
+ *                  cible par path, attrs/content/replace_text, hash obligatoire
+ *                  pour verrou anti-écrasement, dry-run par défaut).
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -241,7 +245,7 @@ defined( 'ABSPATH' ) || exit;
 if ( defined( 'WMA_VERSION' ) ) {
 	return; // Déjà chargé : une seconde copie de ce fichier s'arrête ici.
 }
-define( 'WMA_VERSION', '5.9.0' );
+define( 'WMA_VERSION', '5.9.1' );
 
 /* -------------------------------------------------------------------------
  * Découverte automatique
@@ -1941,6 +1945,74 @@ add_action( 'wp_abilities_api_init', static function () {
 		)
 	);
 
+	/* ---------- Ability : site/update-post-block (écriture) ---------- */
+	wp_register_ability(
+		$prefix . '/update-post-block', array(
+			'label'               => 'Update Post Block',
+			'description'         => 'WRITES. Update ONE Gutenberg block identified by its path (e.g. "3/1/0") returned by site/get-post-blocks. Supported operations: merge attributes in "attrs" (object), replace the block inner HTML entirely with "content" (leaf blocks only), or exactly replace one string inside the block via "replace_text" {find, replace}. Requires expected_content_hash taken from a read ability to avoid overwriting concurrent edits. Defaults to DRY RUN unless confirm=true. Never changes global post title, metadata or other blocks. ' . wma_types_description(),
+			'category'            => $prefix,
+			'input_schema'        => array(
+				'type'       => 'object',
+				'properties' => array(
+					'post_id'            => array( 'type' => 'integer', 'description' => 'Numeric post ID.' ),
+					'slug'               => array( 'type' => 'string',  'description' => 'Post slug (used if post_id is absent).' ),
+					'path'               => array( 'type' => 'string',  'minLength' => 1, 'description' => 'Target block path in the serialized tree, e.g. "3" or "3/1/0".' ),
+					'expected_content_hash' => array( 'type' => 'string', 'minLength' => 1, 'description' => 'MD5 of post_content from a read ability at the time editing was started.' ),
+					'confirm'            => array( 'type' => 'boolean', 'default' => false, 'description' => 'Must be true to actually write. Defaults to false (dry run that returns the proposed change and its new hash).' ),
+					'attrs'              => array( 'type' => 'object', 'description' => 'Attributes to merge into the block.' ),
+					'content'            => array( 'type' => 'string',  'maxLength' => 50000, 'description' => 'Replacement for the complete inner HTML of a LEAF block.' ),
+					'replace_text'       => array(
+						'type'       => 'object',
+						'properties' => array(
+							'find'    => array( 'type' => 'string', 'minLength' => 1 ),
+							'replace' => array( 'type' => 'string' ),
+						),
+						'required' => array( 'find', 'replace' ),
+					),
+				),
+				'required'            => array( 'path', 'expected_content_hash' ),
+			),
+			'output_schema'       => array(
+				'type'       => 'object',
+				'properties' => array(
+					'success'            => array( 'type' => 'boolean' ),
+					'applied'            => array( 'type' => 'boolean', 'description' => 'Whether the change was effectively written.' ),
+					'mode'               => array( 'type' => 'string', 'enum' => array( 'dry_run', 'applied' ) ),
+					'post_id'            => array( 'type' => 'integer' ),
+					'type'               => array( 'type' => 'string' ),
+					'title'              => array( 'type' => 'string' ),
+					'path'               => array( 'type' => 'string' ),
+					'block_name'         => array( 'type' => 'string' ),
+					'content_hash_before' => array( 'type' => 'string' ),
+					'content_hash_after'  => array( 'type' => 'string' ),
+					'old_text'            => array( 'type' => 'string' ),
+					'new_text'            => array( 'type' => 'string' ),
+					'old_length'          => array( 'type' => 'integer' ),
+					'new_length'          => array( 'type' => 'integer' ),
+					'message'             => array( 'type' => 'string' ),
+					'id'                  => array( 'type' => 'integer' ),
+					'status'              => array( 'type' => 'string' ),
+					'link'                => array( 'type' => 'string' ),
+					'edit_url'            => array( 'type' => 'string' ),
+					'new_content_hash'    => array( 'type' => 'string' ),
+				),
+				'required' => array( 'applied', 'mode', 'post_id', 'content_hash_before', 'content_hash_after' ),
+			),
+			'permission_callback' => static function ( $input = array() ) {
+				if ( ! is_user_logged_in() ) {
+					return false;
+				}
+				$post = wma_resolve_post_from_input( $input );
+				if ( is_wp_error( $post ) || ! $post ) {
+					return false;
+				}
+				return current_user_can( 'edit_post', (int) $post->ID );
+			},
+			'execute_callback'    => 'wma_exec_update_post_block',
+			'meta'                => $meta_public( false ),
+		)
+	);
+
 	/* ---------- Ability : site/delete-post (écriture) ---------- */
 
 	wp_register_ability(
@@ -3292,6 +3364,381 @@ function wma_exec_search_post_content( array $input = array() ): array|WP_Error 
 		'match_count'  => $total_found,
 		'truncated'    => $total_found >= $max_results,
 		'matches'      => $matches,
+	);
+}
+
+/**
+ * Helpers pour l'édition partielle par bloc (v5.9.1+).
+ */
+
+/**
+ * Valide et convertit un chemin de bloc « 3/1/0 » en indices numériques.
+ *
+ * @param string $path
+ * @return int[]|WP_Error
+ */
+function wma_path_indices( string $path ): array|WP_Error {
+	$path = trim( $path, "/ \t" );
+
+	if ( '' === $path ) {
+		return new WP_Error( 'wma_invalid_path', 'The "path" parameter is required, e.g. "3" or "3/1/0".' );
+	}
+
+	$parts   = explode( '/', $path );
+	$indices = array();
+
+	foreach ( $parts as $part ) {
+		$part = trim( $part );
+
+		if ( '' === $part || ! ctype_digit( $part ) ) {
+			return new WP_Error( 'wma_invalid_path', 'Block path segments must be non-negative integers, e.g. "3" or "3/1/0".' );
+		}
+
+		if ( strlen( $part ) > 10 ) {
+			return new WP_Error( 'wma_invalid_path', 'Block path segment is out of range.' );
+		}
+
+		$indices[] = (int) $part;
+	}
+
+	if ( empty( $indices ) || count( $indices ) > 20 ) {
+		return new WP_Error( 'wma_invalid_path', 'Block path must contain between 1 and 20 segments.' );
+	}
+
+	return $indices;
+}
+
+/**
+ * Récupère le bloc à un chemin donné dans un arbre parse_blocks().
+ *
+ * @param array $blocks Arbre.
+ * @param int[] $indices Indices.
+ * @return array|null
+ */
+function wma_get_block_by_path( array $blocks, array $indices ): ?array {
+	$cursor = $blocks;
+	$target = null;
+	$last   = count( $indices ) - 1;
+
+	foreach ( $indices as $i => $idx ) {
+		if ( ! is_array( $cursor ) || ! array_key_exists( $idx, $cursor ) || ! is_array( $cursor[ $idx ] ) ) {
+			return null;
+		}
+
+		$target = $cursor[ $idx ];
+
+		if ( $i < $last ) {
+			if ( ! isset( $target['innerBlocks'] ) || ! is_array( $target['innerBlocks'] ) ) {
+				return null;
+			}
+
+			$cursor = $target['innerBlocks'];
+		}
+	}
+
+	return $target;
+}
+
+/**
+ * Applique une mutation récursive sur le bloc situé au chemin donné.
+ *
+ * @param array    $blocks  Arbre par référence.
+ * @param int[]    $indices Indices.
+ * @param callable $mutate Mutation (reçoit le bloc par référence).
+ * @param array    $errors Collecteur d'erreurs.
+ * @return bool
+ */
+function wma_apply_block_mutation( array &$blocks, array $indices, callable $mutate, array &$errors ): bool {
+	if ( empty( $indices ) || ! is_array( $blocks ) ) {
+		return false;
+	}
+
+	$index = array_shift( $indices );
+
+	if ( ! array_key_exists( $index, $blocks ) || ! is_array( $blocks[ $index ] ) ) {
+		$errors[] = 'Block not found at the requested path.';
+		return false;
+	}
+
+	if ( empty( $indices ) ) {
+		$mutate( $blocks[ $index ] );
+		return true;
+	}
+
+	if ( ! isset( $blocks[ $index ]['innerBlocks'] ) || ! is_array( $blocks[ $index ]['innerBlocks'] ) ) {
+		$errors[] = 'Cannot descend further: block is not a container.';
+		return false;
+	}
+
+	$inner = &$blocks[ $index ]['innerBlocks'];
+
+	return wma_apply_block_mutation( $inner, $indices, $mutate, $errors );
+}
+
+/**
+ * site/update-post-block (écriture, per-block, transactionnelle).
+ *
+ * Modifie un seul bloc Gutenberg identifié par son chemin (ex. « 3/1/0 »),
+ * en appliquant une fusion d'attributs et/ou en remplaçant son HTML interne
+ * ou un extrait exact matchant.
+ *
+ * @param array $input
+ * @return array|WP_Error
+ */
+function wma_exec_update_post_block( array $input = array() ): array|WP_Error {
+	$post = wma_resolve_post_from_input( $input );
+	if ( is_wp_error( $post ) ) {
+		return $post;
+	}
+
+	$type_gate = wma_post_type_gate( $post->post_type );
+	if ( is_wp_error( $type_gate ) ) {
+		return $type_gate;
+	}
+
+	if ( wma_is_nonpublic_post( $post ) && ! wma_can_access_nonpublic() ) {
+		return new WP_Error(
+			'wma_post_forbidden',
+			'Updating non-public content (status: ' . $post->post_status . ') requires the administrator role.'
+		);
+	}
+
+	if ( ! current_user_can( 'edit_post', (int) $post->ID ) ) {
+		return new WP_Error(
+			'wma_post_forbidden',
+			'You do not have the capability to edit this post.'
+		);
+	}
+
+	if ( ! post_type_supports( (string) $post->post_type, 'editor' ) ) {
+		return new WP_Error(
+			'wma_editor_unsupported',
+			'This post type does not support the block editor; its content is not block-serialized.'
+		);
+	}
+
+	$expected_hash = trim( (string) ( $input['expected_content_hash'] ?? '' ) );
+	if ( '' === $expected_hash ) {
+		return new WP_Error(
+			'wma_expected_hash_required',
+			'expected_content_hash is required and must match the value returned by read abilities to prevent overwriting concurrent edits.'
+		);
+	}
+
+	$current_hash = md5( (string) $post->post_content );
+	if ( $current_hash !== $expected_hash ) {
+		return new WP_Error(
+			'wma_stale_content',
+			sprintf(
+				'Content has changed since it was read: expected hash %1$s, current hash %2$s. Re-read the blocks before editing.',
+				$expected_hash,
+				$current_hash
+			)
+		);
+	}
+
+	$path = (string) ( $input['path'] ?? '' );
+	$indices = wma_path_indices( $path );
+	if ( is_wp_error( $indices ) ) {
+		return $indices;
+	}
+
+	$confirms = filter_var( $input['confirm'] ?? false, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE );
+	if ( null === $confirms ) {
+		$confirms = false;
+	}
+
+	$has_attrs   = array_key_exists( 'attrs', $input ) && is_array( $input['attrs'] );
+	$has_content = array_key_exists( 'content', $input );
+	$has_replace = isset( $input['replace_text'] ) && is_array( $input['replace_text'] );
+
+	if ( ! $has_attrs && ! $has_content && ! $has_replace ) {
+		return new WP_Error(
+			'wma_nothing_to_update',
+			'Provide at least one of "attrs", "content" (replacement of the block inner HTML) or "replace_text" (exact match inside the block).'
+		);
+	}
+
+	$parsed = parse_blocks( (string) $post->post_content );
+	$target = wma_get_block_by_path( $parsed, $indices );
+
+	if ( ! is_array( $target ) ) {
+		return new WP_Error(
+			'wma_block_not_found',
+			sprintf( 'Block not found at path "%s".', $path )
+		);
+	}
+
+	if ( $has_content && ! empty( $target['innerBlocks'] ) && is_array( $target['innerBlocks'] ) ) {
+		return new WP_Error(
+			'wma_nested_target',
+			'“content” replacement is only allowed on leaf blocks (blocks with child blocks must be edited on one of their descendants).'
+		);
+	}
+
+	if ( $has_content && is_scalar( $input['content'] ) && strlen( (string) $input['content'] ) > 50000 ) {
+		return new WP_Error(
+			'wma_content_too_long',
+			'The “content” parameter must be 50000 characters or fewer.'
+		);
+	}
+
+	$find = '';
+	$replace = '';
+	if ( $has_replace ) {
+		$find    = (string) ( $input['replace_text']['find'] ?? '' );
+		$replace = (string) ( $input['replace_text']['replace'] ?? '' );
+
+		if ( '' === $find ) {
+			return new WP_Error( 'wma_invalid_replace', 'replace_text.find must be a non-empty string.' );
+		}
+
+		$occurrences = 0;
+		foreach ( (array) ( $target['innerContent'] ?? array() ) as $chunk ) {
+			if ( is_string( $chunk ) ) {
+				$occurrences += substr_count( $chunk, $find );
+			}
+		}
+
+		if ( 1 !== $occurrences ) {
+			return new WP_Error(
+				'wma_replace_count',
+				sprintf( 'replace_text.find must match exactly one occurrence in the block; found %d.', $occurrences )
+			);
+		}
+	}
+
+	$old_html  = (string) ( $target['innerHTML'] ?? '' );
+	$old_text  = trim( (string) preg_replace( '/\s+/u', ' ', wp_strip_all_tags( $old_html ) ) );
+	$old_block = $target;
+	$old_serialized = serialize_blocks( array( $target ) );
+
+	$errors  = array();
+	$changed = false;
+
+	$mutate = static function ( &$node ) use ( $input, $has_attrs, $has_content, $has_replace, $find, $replace, &$errors, &$changed ): void {
+		if ( $has_attrs ) {
+			if ( ! isset( $node['attrs'] ) || ! is_array( $node['attrs'] ) ) {
+				$node['attrs'] = array();
+			}
+
+			foreach ( (array) $input['attrs'] as $key => $value ) {
+				if ( ! is_string( $key ) || '' === $key ) {
+					continue;
+				}
+
+				$node['attrs'][ $key ] = $value;
+			}
+
+			$changed = true;
+		}
+
+		if ( $has_content ) {
+			$new_html = wma_kses_content( (string) $input['content'] );
+
+			$node['innerHTML']    = $new_html;
+			$node['innerContent'] = array( $new_html );
+			$changed              = true;
+		}
+
+		if ( $has_replace ) {
+			$chunks = array_values( (array) ( $node['innerContent'] ?? array() ) );
+			$new_chunks = array();
+			$replaced   = false;
+
+			foreach ( $chunks as $chunk ) {
+				if ( is_string( $chunk ) && ! $replaced ) {
+					$pos = strpos( $chunk, $find );
+
+					if ( false !== $pos ) {
+						$chunk    = substr_replace( $chunk, $replace, $pos, strlen( $find ) );
+						$replaced = true;
+					}
+				}
+
+				$new_chunks[] = $chunk;
+			}
+
+			if ( ! $replaced ) {
+				$errors[] = 'Could not apply the requested text replacement.';
+				return;
+			}
+
+			$node['innerContent'] = $new_chunks;
+			$node['innerHTML']    = implode( '', $new_chunks );
+			$changed              = true;
+		}
+	};
+
+	$mutation_ok = wma_apply_block_mutation( $parsed, $indices, $mutate, $errors );
+
+	if ( ! $mutation_ok || ! empty( $errors ) || ! $changed ) {
+		$message = empty( $errors ) ? 'No block change could be applied.' : implode( ' ', $errors );
+
+		return new WP_Error( 'wma_block_update_failed', $message );
+	}
+
+	$new_content = serialize_blocks( $parsed );
+
+	if ( $new_content === (string) $post->post_content ) {
+		return new WP_Error( 'wma_block_update_no_change', 'The calculated change is identical to the current content.' );
+	}
+
+	$new_target = wma_get_block_by_path( $parsed, $indices );
+	$new_html   = is_array( $new_target ) ? (string) ( $new_target['innerHTML'] ?? '' ) : '';
+	$new_text   = trim( (string) preg_replace( '/\s+/u', ' ', wp_strip_all_tags( $new_html ) ) );
+
+	$preview_limit = 1000;
+
+	$plan = array(
+		'post_id'             => (int) $post->ID,
+		'type'                => (string) $post->post_type,
+		'title'               => (string) $post->post_title,
+		'path'                => $path,
+		'block_name'          => (string) ( $target['blockName'] ?? '' ),
+		'content_hash_before' => $current_hash,
+		'content_hash_after'  => md5( $new_content ),
+		'old_text'            => mb_strlen( $old_text ) > $preview_limit ? ( mb_substr( $old_text, 0, $preview_limit ) . '…' ) : $old_text,
+		'new_text'            => mb_strlen( $new_text ) > $preview_limit ? ( mb_substr( $new_text, 0, $preview_limit ) . '…' ) : $new_text,
+		'old_length'          => strlen( (string) $post->post_content ),
+		'new_length'          => strlen( $new_content ),
+	);
+
+	if ( ! $confirms ) {
+		$plan['applied'] = false;
+		$plan['mode']    = 'dry_run';
+		$plan['message'] = 'Dry run: no data was written. Re-run with confirm=true after checking the proposed change.';
+
+		return $plan;
+	}
+
+	$postarr = array(
+		'ID'           => (int) $post->ID,
+		'post_content' => $new_content,
+	);
+
+	$result = wp_update_post( wp_slash( $postarr ), true );
+
+	if ( is_wp_error( $result ) ) {
+		return $result;
+	}
+
+	$updated = get_post( (int) $result );
+
+	return array_merge(
+		$plan,
+		array(
+			'applied'            => true,
+			'mode'               => 'applied',
+			'success'            => true,
+			'id'                 => (int) $result,
+			'status'             => $updated ? (string) $updated->post_status : '',
+			'link'               => $updated ? (string) get_permalink( $updated ) : '',
+			'edit_url'           => (string) get_edit_post_link( (int) $result, 'raw' ),
+			'new_content_hash'   => $updated ? (string) md5( (string) $updated->post_content ) : (string) $plan['content_hash_after'],
+			'new_length'         => $updated ? (int) strlen( (string) $updated->post_content ) : (int) $plan['new_length'],
+			'message'            => 'Block updated successfully.',
+		)
 	);
 }
 
