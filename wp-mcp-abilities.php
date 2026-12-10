@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP MCP Abilities
  * Description: Connecteur MCP générique pour sites WordPress (ACF). Expose des tools WordPress (Abilities API) via MCP (plugin mcp-adapter) pour les agents IA (n8n, Claude, cptr, etc.). Un seul fichier, identique sur tous les sites : les types de contenus, taxonomies et descriptions sont découverts dynamiquement — aucune configuration par site.
- * Version:     5.8.0
+ * Version:     5.9.0
  * Author:      krikrak
  * License:     GPL-2.0-or-later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -16,7 +16,7 @@
  * Catégorie / préfixe des abilities : « site » — neutre, identique sur tous
  * les sites (renommable via le filtre wma_category en cas de collision).
  *
- * Abilities exposées (20) :
+ * Abilities exposées (23) :
  *  - site/list-post-types   (lecture)  Types de contenus détectés (types publics +, pour les comptes autorisés, types non publics « non_public ») : labels, descriptions (ACF), compteurs, taxonomies, champs ACF (inventaire).
  *  - site/get-recent-posts  (lecture)  Derniers contenus (inclut type + type_label).
  *  - site/search-posts      (lecture)  Recherche plein texte (multi-types, filtrable par type).
@@ -228,6 +228,8 @@
  *  - v5.8.0      : + site/list-post-revisions + site/get-post-revision (révisions d'un
  *                  contenu — lecture seule, edit permission requise, pas de rollback
  *                  automatique).
+ *  - v5.9.0      : + site/get-post-blocks + site/search-post-content +
+ *                  site/get-post-content-window (lecture sans relire la totalité).
  *                  les valeurs brutes : la méta structurée (tableaux
  *                  sérialisés : CF7 « _messages », « _mail »…) est désormais
  *                  désérialisée explicitement (maybe_unserialize) — elle
@@ -239,7 +241,7 @@ defined( 'ABSPATH' ) || exit;
 if ( defined( 'WMA_VERSION' ) ) {
 	return; // Déjà chargé : une seconde copie de ce fichier s'arrête ici.
 }
-define( 'WMA_VERSION', '5.8.0' );
+define( 'WMA_VERSION', '5.9.0' );
 
 /* -------------------------------------------------------------------------
  * Découverte automatique
@@ -1394,6 +1396,167 @@ add_action( 'wp_abilities_api_init', static function () {
 	);
 
 
+
+	/* ---------- Ability : site/get-post-blocks (lecture) ---------- */
+	wp_register_ability(
+		$prefix . '/get-post-blocks', array(
+			'label'               => 'Get Post Blocks',
+			'description'         => 'READ-ONLY. Parse a content item into indexed Gutenberg blocks: path (stable nested index), block name, supported attributes, plain-text preview, content length and child count. The content itself is not modified. Useful before targeting a section or a future partial update.',
+			'category'            => $prefix,
+			'input_schema'        => array(
+				'type'       => 'object',
+				'properties' => array(
+					'post_id'      => array( 'type' => 'integer', 'description' => 'Numeric post ID.' ),
+					'slug'         => array( 'type' => 'string',  'description' => 'Post slug (used if post_id is absent).' ),
+					'max_depth'    => array( 'type' => 'integer', 'minimum' => 1, 'maximum' => 20, 'default' => 8, 'description' => 'Maximum nesting depth returned.' ),
+					'max_blocks'   => array( 'type' => 'integer', 'minimum' => 1, 'maximum' => 500, 'default' => 200, 'description' => 'Maximum number of flattened blocks returned.' ),
+					'preview'      => array( 'type' => 'integer', 'minimum' => 1, 'maximum' => 2000, 'default' => 280, 'description' => 'Maximum number of characters returned for text/html previews.' ),
+					'include_attrs' => array( 'type' => 'boolean', 'default' => false, 'description' => 'Include supported block attributes when available (true = larger payload).' ),
+				),
+			),
+			'output_schema'       => array(
+				'type'       => 'object',
+				'properties' => array(
+					'post_id'         => array( 'type' => 'integer' ),
+					'type'            => array( 'type' => 'string' ),
+					'title'           => array( 'type' => 'string' ),
+					'content_hash'    => array( 'type' => 'string' ),
+					'total_length'    => array( 'type' => 'integer' ),
+					'block_count'     => array( 'type' => 'integer', 'description' => 'Number of root blocks.' ),
+					'descendant_count'=> array( 'type' => 'integer', 'description' => 'Number of blocks in the complete, non-truncated tree below the root level.' ),
+					'returned_blocks' => array( 'type' => 'integer' ),
+					'truncated'       => array( 'type' => 'boolean' ),
+					'blocks'          => array(
+						'type'  => 'array',
+						'items' => array(
+							'type'       => 'object',
+							'properties' => array(
+								'path'           => array( 'type' => 'string', 'description' => 'Dotted zero-based path in the serialized block tree, e.g. 3 or 3/1/0.' ),
+								'name'           => array( 'type' => 'string' ),
+								'depth'          => array( 'type' => 'integer' ),
+								'text'           => array( 'type' => 'string', 'description' => 'Plain-text preview of the block.' ),
+								'html_preview'   => array( 'type' => 'string', 'description' => 'Raw HTML preview of the block.' ),
+								'length'         => array( 'type' => 'integer', 'description' => 'Serialized length of the block.' ),
+								'child_count'    => array( 'type' => 'integer' ),
+								'descendant_count'=> array( 'type' => 'integer' ),
+								'leaf'           => array( 'type' => 'boolean' ),
+								'attrs'          => array( 'type' => 'object', 'description' => 'Optional block attributes when include_attrs=true.' ),
+							),
+							'required' => array( 'path', 'name', 'depth', 'text', 'length' ),
+						),
+					),
+				),
+				'required' => array( 'post_id', 'type', 'title', 'content_hash', 'total_length', 'block_count', 'blocks' ),
+			),
+			'permission_callback' => static function ( $input = array() ) {
+				return is_user_logged_in();
+			},
+			'execute_callback'    => 'wma_exec_get_post_blocks',
+			'meta'                => $meta_public( true ),
+		)
+	);
+
+	/* ---------- Ability : site/search-post-content (lecture) ---------- */
+	wp_register_ability(
+		$prefix . '/search-post-content', array(
+			'label'               => 'Search Post Content',
+			'description'         => 'READ-ONLY. Search a content item for a substring or pattern. mode="blocks" searches parsed block text and returns block paths; mode="raw" searches the serialized Gutenberg markup and returns character offsets. Nothing is modified.',
+			'category'            => $prefix,
+			'input_schema'        => array(
+				'type'       => 'object',
+				'properties' => array(
+					'post_id'             => array( 'type' => 'integer', 'description' => 'Numeric post ID.' ),
+					'slug'                => array( 'type' => 'string',  'description' => 'Post slug (used if post_id is absent).' ),
+					'query'               => array( 'type' => 'string',  'minLength' => 1, 'description' => 'Text or regular expression to search for.' ),
+					'mode'                => array( 'type' => 'string', 'enum' => array( 'blocks', 'raw' ), 'default' => 'blocks', 'description' => 'Whether to search parsed block text or serialized markup.' ),
+					'regex'               => array( 'type' => 'boolean', 'default' => false, 'description' => 'When true, query is treated as a PCRE expression.' ),
+					'case_insensitive'    => array( 'type' => 'boolean', 'default' => true, 'description' => 'Whether the search is case-insensitive.' ),
+					'max_results'         => array( 'type' => 'integer', 'minimum' => 1, 'maximum' => 200, 'default' => 20, 'description' => 'Maximum number of matches returned.' ),
+					'include_attrs'       => array( 'type' => 'boolean', 'default' => false, 'description' => 'Also search serialized block attributes when mode="blocks".' ),
+					'context'             => array( 'type' => 'integer', 'minimum' => 0, 'maximum' => 1000, 'default' => 160, 'description' => 'Number of characters of context included on each side of a match.' ),
+				),
+				'required'            => array( 'query' ),
+			),
+			'output_schema'       => array(
+				'type'       => 'object',
+				'properties' => array(
+					'post_id'      => array( 'type' => 'integer' ),
+					'type'         => array( 'type' => 'string' ),
+					'title'        => array( 'type' => 'string' ),
+					'content_hash' => array( 'type' => 'string' ),
+					'total_length' => array( 'type' => 'integer' ),
+					'mode'         => array( 'type' => 'string' ),
+					'match_count'  => array( 'type' => 'integer' ),
+					'truncated'    => array( 'type' => 'boolean' ),
+					'matches'      => array(
+						'type'  => 'array',
+						'items' => array(
+							'type'       => 'object',
+							'properties' => array(
+								'path'                => array( 'type' => 'string', 'description' => 'Block path when mode="blocks".' ),
+								'name'                => array( 'type' => 'string', 'description' => 'Block name when mode="blocks".' ),
+								'offset'              => array( 'type' => 'integer', 'description' => 'Character offset in the searched text.' ),
+								'offset_within_block'  => array( 'type' => 'integer', 'description' => 'Match offset inside the block text when mode="blocks".' ),
+								'matched'             => array( 'type' => 'string', 'description' => 'Exact text matched.' ),
+								'field'               => array( 'type' => 'string', 'description' => '"text" or "attrs" when mode="blocks".' ),
+								'snippet'             => array( 'type' => 'string' ),
+							),
+							'required' => array( 'offset', 'matched', 'snippet' ),
+						),
+					),
+				),
+				'required' => array( 'post_id', 'type', 'title', 'content_hash', 'total_length', 'mode', 'match_count', 'matches' ),
+			),
+			'permission_callback' => static function ( $input = array() ) {
+				return is_user_logged_in();
+			},
+			'execute_callback'    => 'wma_exec_search_post_content',
+			'meta'                => $meta_public( true ),
+		)
+	);
+
+	/* ---------- Ability : site/get-post-content-window (lecture) ---------- */
+	wp_register_ability(
+		$prefix . '/get-post-content-window', array(
+			'label'               => 'Get Post Content Window',
+			'description'         => 'READ-ONLY. Read a bounded slice of a content item: by explicit offsets or around the first occurrence of an anchor. Useful to inspect/edit one section without transferring the whole document.',
+			'category'            => $prefix,
+			'input_schema'        => array(
+				'type'       => 'object',
+				'properties' => array(
+					'post_id'         => array( 'type' => 'integer', 'description' => 'Numeric post ID.' ),
+					'slug'            => array( 'type' => 'string',  'description' => 'Post slug (used if post_id is absent).' ),
+					'anchor'          => array( 'type' => 'string',  'description' => 'Text to locate in the content before returning the window.' ),
+					'regex'           => array( 'type' => 'boolean', 'default' => false, 'description' => 'When true, anchor is treated as a regular expression.' ),
+					'case_insensitive'=> array( 'type' => 'boolean', 'default' => true, 'description' => 'Whether anchor matching is case-insensitive.' ),
+					'start'           => array( 'type' => 'integer', 'minimum' => 0, 'description' => 'Start character offset (defaults to 0, or anchor-offset-context when anchor is used).' ),
+					'length'          => array( 'type' => 'integer', 'minimum' => 1, 'maximum' => 50000, 'default' => 5000, 'description' => 'Maximum number of characters included.' ),
+					'context'         => array( 'type' => 'integer', 'minimum' => 0, 'maximum' => 20000, 'default' => 1000, 'description' => 'Total context size used only when anchor is present.' ),
+					'case_insensitive' => array( 'type' => 'boolean', 'default' => true, 'description' => 'Compatibility alias for anchor matching.' ),
+				),
+			),
+			'output_schema'       => array(
+				'type'       => 'object',
+				'properties' => array(
+					'post_id'      => array( 'type' => 'integer' ),
+					'type'         => array( 'type' => 'string' ),
+					'title'        => array( 'type' => 'string' ),
+					'content_hash' => array( 'type' => 'string' ),
+					'total_length' => array( 'type' => 'integer' ),
+					'found'        => array( 'type' => 'boolean' ),
+					'offset'       => array( 'type' => 'integer', 'description' => 'Start offset returned.' ),
+					'end'          => array( 'type' => 'integer', 'description' => 'End offset returned.' ),
+					'content'      => array( 'type' => 'string' ),
+				),
+				'required' => array( 'post_id', 'type', 'title', 'content_hash', 'total_length', 'found', 'offset', 'end', 'content' ),
+			),
+			'permission_callback' => static function ( $input = array() ) {
+				return is_user_logged_in();
+			},
+			'execute_callback'    => 'wma_exec_get_post_content_window',
+			'meta'                => $meta_public( true ),
+		)
+	);
 
 	/* ---------- Ability : site/list-post-revisions (lecture) ---------- */
 
@@ -2741,6 +2904,508 @@ function wma_exec_get_post( $input = array() ) {
 	return array( 'post' => $formatted );
 }
 
+
+
+/**
+ * Helpers communs aux 3 nouveaux outils de lecture. Résout un contenu par
+ * post_id/slug puis applique strictement les mêmes garde-fous que site/get-post.
+ *
+ * @param array $input Entrée brute.
+ * @return WP_Post|WP_Error
+ */
+function wma_resolve_post_from_input( array $input ) {
+	if ( ! is_user_logged_in() ) {
+		return new WP_Error( 'wma_auth_required', 'Authentication is required.' );
+	}
+
+	$post = null;
+
+	if ( isset( $input['post_id'] ) ) {
+		$post_id = absint( $input['post_id'] );
+		if ( $post_id > 0 ) {
+			$post = get_post( $post_id );
+		}
+	} elseif ( isset( $input['slug'] ) && '' !== (string) $input['slug'] ) {
+		$posts = get_posts(
+			array(
+				'name'        => (string) $input['slug'],
+				'post_type'   => 'any',
+				'post_status' => 'any',
+				'numberposts' => 1,
+			)
+		);
+		if ( ! empty( $posts ) ) {
+			$post = $posts[0];
+		}
+	}
+
+	if ( ! $post instanceof WP_Post ) {
+		return new WP_Error( 'wma_post_not_found', 'Post not found.' );
+	}
+
+	// Garde-fou : contenus non publiés réservés au rôle autorisé.
+	if ( $post->post_status !== 'publish' && ! wma_can_access_nonpublic() ) {
+		return new WP_Error( 'wma_post_forbidden', 'Non-public content is only visible to administrators.' );
+	}
+
+	// Garde-fou : type de contenu.
+	$type_gate = wma_post_type_gate( $post->post_type );
+	if ( is_wp_error( $type_gate ) ) {
+		return $type_gate;
+	}
+
+	return $post;
+}
+
+/**
+ * Compte l'ensemble des blocs descendants d'un arbre parse_blocks().
+ *
+ * @param array $blocks Arbre de blocs.
+ * @return int
+ */
+function wma_count_descendant_post_blocks( array $blocks ): int {
+	$count = 0;
+
+	foreach ( $blocks as $block ) {
+		++$count;
+
+		if ( ! empty( $block['innerBlocks'] ) && is_array( $block['innerBlocks'] ) ) {
+			$count += wma_count_descendant_post_blocks( $block['innerBlocks'] );
+		}
+	}
+
+	return $count;
+}
+
+/**
+ * Parcourt un arbre parse_blocks() et retourne une liste plate de blocs.
+ *
+ * @param WP_Post $post          Contenu.
+ * @param array   $input         Options.
+ * @param array   $flat          Accumulateur par référence.
+ * @param int     $total_count   Nombre total de blocs descendant (informations).
+ */
+function wma_flat_post_blocks( WP_Post $post, array $input, array &$flat, int $total_count ): void {
+	$parsed = parse_blocks( $post->post_content );
+
+	$max_depth    = min( 20, max( 1, (int) ( $input['max_depth'] ?? 8 ) ) );
+	$max_blocks   = min( 500, max( 1, (int) ( $input['max_blocks'] ?? 200 ) ) );
+	$preview_len  = min( 2000, max( 1, (int) ( $input['preview'] ?? 280 ) ) );
+	$include_attrs = (bool) ( $input['include_attrs'] ?? false );
+
+	$walker = null;
+
+	$walker = static function ( array $blocks, string $parent, int $depth ) use ( &$walker, &$flat, $max_depth, $max_blocks, $preview_len, $include_attrs ): void {
+		if ( count( $flat ) >= $max_blocks ) {
+			return;
+		}
+
+		foreach ( $blocks as $index => $block ) {
+			if ( count( $flat ) >= $max_blocks ) {
+				break;
+			}
+
+			if ( $depth > $max_depth ) {
+				continue;
+			}
+
+			$path = ( '' === $parent ) ? (string) $index : $parent . '/' . $index;
+
+			$html = isset( $block['innerHTML'] ) ? (string) $block['innerHTML'] : serialize_blocks( array( $block ) );
+			$text = trim( preg_replace( '/\s+/u', ' ', wp_strip_all_tags( $html ) ) );
+
+			$child_count   = isset( $block['innerBlocks'] ) && is_array( $block['innerBlocks'] ) ? count( $block['innerBlocks'] ) : 0;
+			$descendants   = ( $child_count > 0 ) ? wma_count_descendant_post_blocks( $block['innerBlocks'] ) : 0;
+			$serialized    = serialize_blocks( array( $block ) );
+
+			$item = array(
+				'path'           => $path,
+				'name'           => (string) ( $block['blockName'] ?? '' ),
+				'depth'          => $depth,
+				'text'           => ( mb_strlen( $text ) > $preview_len ) ? ( mb_substr( $text, 0, $preview_len ) . '…' ) : $text,
+				'html_preview'   => ( mb_strlen( $html ) > $preview_len ) ? ( mb_substr( $html, 0, $preview_len ) . '…' ) : $html,
+				'length'         => strlen( $serialized ),
+				'child_count'    => $child_count,
+				'descendant_count' => $descendants,
+				'leaf'           => 0 === $child_count,
+			);
+
+			if ( $include_attrs ) {
+				$attrs = ( isset( $block['attrs'] ) && is_array( $block['attrs'] ) ) ? $block['attrs'] : array();
+				$item['attrs'] = $attrs;
+			}
+
+			$flat[] = $item;
+
+			if ( $child_count > 0 ) {
+				$walker( $block['innerBlocks'], $path, $depth + 1 );
+			}
+		}
+	};
+
+	$walker( $parsed, '', 1 );
+}
+
+/**
+ * site/get-post-blocks — lecture structurée des blocs.
+ *
+ * @param array $input
+ * @return array|WP_Error
+ */
+function wma_exec_get_post_blocks( array $input = array() ): array|WP_Error {
+	$post = wma_resolve_post_from_input( $input );
+	if ( is_wp_error( $post ) ) {
+		return $post;
+	}
+
+	$descendant_count = wma_count_descendant_post_blocks( parse_blocks( $post->post_content ) );
+
+	$flat = array();
+	wma_flat_post_blocks( $post, $input, $flat, $descendant_count );
+
+	return array(
+		'post_id'         => (int) $post->ID,
+		'type'            => (string) $post->post_type,
+		'title'           => (string) $post->post_title,
+		'content_hash'    => md5( (string) $post->post_content ),
+		'total_length'    => (int) strlen( (string) $post->post_content ),
+		'block_count'     => count( parse_blocks( $post->post_content ) ),
+		'descendant_count' => $descendant_count,
+		'returned_blocks' => count( $flat ),
+		'truncated'       => count( $flat ) < $descendant_count,
+		'blocks'          => $flat,
+	);
+}
+
+/**
+ * Recherche une chaîne dans un texte.
+ *
+ * @param string $haystack Texte à fouiller.
+ * @param string $query    motif.
+ * @param bool   $regex    Regex renforcée.
+ * @param bool   $ci       Insensible à la casse.
+ * @param int    $context  Contexte en caractères.
+ * @param int    $limit    Limite locale.
+ * @return array
+ */
+function wma_find_text_matches( string $haystack, string $query, bool $regex, bool $ci, int $context, int $limit ): array {
+	$results = array();
+	$offset  = 0;
+
+	if ( '' === $haystack || '' === $query || $limit <= 0 ) {
+		return $results;
+	}
+
+	if ( $regex ) {
+		$flags   = $ci ? 'iu' : 'u';
+		$pattern = '/' . str_replace( '/', '\\/', $query ) . '/' . $flags;
+
+		$preg_errno = 0;
+		$preg_ret   = preg_match_all( $pattern, $haystack, $match_array, PREG_OFFSET_CAPTURE );
+		if ( false === $preg_ret ) {
+			return array( '__error__' => new WP_Error( 'wma_regex_invalid', 'Invalid regular expression.' ) );
+		}
+
+		$entries = $match_array[0] ?? array();
+		foreach ( $entries as $entry ) {
+			if ( count( $results ) >= $limit ) {
+				break;
+			}
+
+			$byte_offset = (int) ( $entry[1] ?? 0 );
+			$matched     = isset( $entry[0] ) ? (string) $entry[0] : '';
+			$char_offset = (int) mb_strlen( substr( $haystack, 0, $byte_offset ), 'UTF-8' );
+
+			$start    = max( 0, $char_offset - $context );
+			$end      = min( mb_strlen( $haystack, 'UTF-8' ), $char_offset + mb_strlen( $matched, 'UTF-8' ) + $context );
+			$snippet  = mb_substr( $haystack, $start, $end - $start, 'UTF-8' );
+
+			$results[] = array(
+				'offset'   => $char_offset,
+				'matched'  => $matched,
+				'snippet'  => $snippet,
+			);
+		}
+
+		return $results;
+	}
+
+	$needle = $ci ? mb_strtolower( $query, 'UTF-8' ) : $query;
+	$text   = $ci ? mb_strtolower( $haystack, 'UTF-8' ) : $haystack;
+
+	while ( ( $position = mb_strpos( $text, $needle, $offset, 'UTF-8' ) ) !== false && count( $results ) < $limit ) {
+		$matched_len  = mb_strlen( $query, 'UTF-8' );
+		$start        = max( 0, $position - $context );
+		$end          = min( mb_strlen( $haystack, 'UTF-8' ), $position + $matched_len + $context );
+		$snippet      = mb_substr( $haystack, $start, $end - $start, 'UTF-8' );
+
+		$results[] = array(
+			'offset'  => (int) $position,
+			'matched' => mb_substr( $haystack, $position, $matched_len, 'UTF-8' ),
+			'snippet' => $snippet,
+		);
+
+		$offset = $position + max( 1, $matched_len );
+	}
+
+	return $results;
+}
+
+/**
+ * site/search-post-content — recherche ciblée dans un contenu.
+ *
+ * @param array $input
+ * @return array|WP_Error
+ */
+function wma_exec_search_post_content( array $input = array() ): array|WP_Error {
+	$post = wma_resolve_post_from_input( $input );
+	if ( is_wp_error( $post ) ) {
+		return $post;
+	}
+
+	$query     = (string) ( $input['query'] ?? '' );
+	if ( '' === $query ) {
+		return new WP_Error( 'wma_query_empty', 'Search query is required.' );
+	}
+
+	$mode        = (string) ( $input['mode'] ?? 'blocks' );
+	$regex       = (bool) ( $input['regex'] ?? false );
+	$ci          = (bool) ( $input['case_insensitive'] ?? true );
+	$include_attrs = (bool) ( $input['include_attrs'] ?? false );
+	$max_results = min( 200, max( 1, (int) ( $input['max_results'] ?? 20 ) ) );
+	$context     = min( 1000, max( 0, (int) ( $input['context'] ?? 160 ) ) );
+
+	if ( 'raw' === $mode ) {
+		$matches = wma_find_text_matches( (string) $post->post_content, $query, $regex, $ci, $context, $max_results );
+		if ( isset( $matches['__error__'] ) && is_wp_error( $matches['__error__'] ) ) {
+			return $matches['__error__'];
+		}
+
+		$total        = count( $matches );
+		$truncated    = $total >= $max_results;
+		$returned     = array();
+		$count        = 0;
+
+		foreach ( $matches as $match ) {
+			if ( $count >= $max_results ) {
+				break;
+			}
+			$entry = array(
+				'offset'   => (int) $match['offset'],
+				'matched'  => $match['matched'],
+				'snippet'  => $match['snippet'],
+				'field'    => 'content',
+			);
+			$returned[] = $entry;
+			++$count;
+		}
+
+		return array(
+			'post_id'      => (int) $post->ID,
+			'type'         => (string) $post->post_type,
+			'title'        => (string) $post->post_title,
+			'content_hash' => md5( (string) $post->post_content ),
+			'total_length' => (int) strlen( (string) $post->post_content ),
+			'mode'         => 'raw',
+			'match_count'  => count( $returned ),
+			'truncated'    => $truncated,
+			'matches'      => $returned,
+		);
+	}
+
+	$flat = array();
+	wma_flat_post_blocks(
+		$post,
+		array(
+			'max_depth'     => (int) ( $input['max_depth'] ?? 20 ),
+			'max_blocks'    => 500,
+			'preview'       => $context > 0 ? min( 2000, $context + 600 ) : 280,
+			'include_attrs' => (bool) ( $input['include_attrs'] ?? true ),
+		),
+		$flat,
+		wma_count_descendant_post_blocks( parse_blocks( $post->post_content ) )
+	);
+
+	$matches     = array();
+	$total_found = 0;
+
+	foreach ( $flat as $block ) {
+		if ( count( $matches ) >= $max_results ) {
+			break;
+		}
+
+		if ( isset( $block['path'] ) === false ) {
+			continue;
+		}
+
+		$targets = array();
+
+		$text = (string) ( $block['text'] ?? '' );
+		if ( '' !== $text ) {
+			$targets[] = array( 'field' => 'text', 'value' => $text );
+		}
+
+		if ( $include_attrs && isset( $block['attrs'] ) && is_array( $block['attrs'] ) ) {
+			$encoded = wp_json_encode( $block['attrs'], JSON_UNESCAPED_UNICODE );
+			if ( false !== $encoded ) {
+				$targets[] = array( 'field' => 'attrs', 'value' => $encoded );
+			}
+		}
+
+		foreach ( $targets as $target ) {
+			if ( count( $matches ) >= $max_results ) {
+				break;
+			}
+
+			$local = wma_find_text_matches( (string) $target['value'], $query, $regex, $ci, $context, $max_results - count( $matches ) );
+			if ( isset( $local['__error__'] ) ) {
+				return $local['__error__'];
+			}
+
+			foreach ( $local as $match ) {
+				if ( count( $matches ) >= $max_results ) {
+					break;
+				}
+
+				$matches[] = array(
+					'path'               => (string) $block['path'],
+					'name'               => (string) $block['name'],
+					'offset'             => (int) $match['offset'],
+					'offset_within_block' => (int) $match['offset'],
+					'matched'            => (string) $match['matched'],
+					'field'              => (string) $target['field'],
+					'snippet'            => (string) $match['snippet'],
+				);
+			}
+		}
+	}
+
+	$total_found = count( $matches );
+
+	return array(
+		'post_id'      => (int) $post->ID,
+		'type'         => (string) $post->post_type,
+		'title'        => (string) $post->post_title,
+		'content_hash' => md5( (string) $post->post_content ),
+		'total_length' => (int) strlen( (string) $post->post_content ),
+		'mode'         => 'blocks',
+		'match_count'  => $total_found,
+		'truncated'    => $total_found >= $max_results,
+		'matches'      => $matches,
+	);
+}
+
+/**
+ * Locate anchor in content and return its starting character offset.
+ *
+ * @param string $haystack
+ * @param string $anchor
+ * @param bool   $regex
+ * @param bool   $ci
+ * @return int|false
+ */
+function wma_find_anchor_offset( string $haystack, string $anchor, bool $regex, bool $ci ) {
+	if ( '' === $anchor ) {
+		return false;
+	}
+
+	if ( $regex ) {
+		$pattern = '/' . str_replace( '/', '\\/', $anchor ) . '/' . ( $ci ? 'iu' : 'u' );
+		if ( false === @preg_match( $pattern, $haystack, $m, PREG_OFFSET_CAPTURE ) ) {
+			return false;
+		}
+
+		if ( ! isset( $m[0][1] ) ) {
+			return false;
+		}
+
+		return (int) mb_strlen( substr( $haystack, 0, (int) $m[0][1] ), 'UTF-8' );
+	}
+
+	$needle = $ci ? mb_strtolower( $anchor, 'UTF-8' ) : $anchor;
+	$text   = $ci ? mb_strtolower( $haystack, 'UTF-8' ) : $haystack;
+	$pos    = mb_strpos( $text, $needle, 0, 'UTF-8' );
+
+	return false === $pos ? false : (int) $pos;
+}
+
+/**
+ * site/get-post-content-window — lecture bornée.
+ *
+ * @param array $input
+ * @return array|WP_Error
+ */
+function wma_exec_get_post_content_window( array $input = array() ): array|WP_Error {
+	$post = wma_resolve_post_from_input( $input );
+	if ( is_wp_error( $post ) ) {
+		return $post;
+	}
+
+	$content       = (string) $post->post_content;
+	$total_length  = (int) strlen( $content );
+	$length        = min( 50000, max( 1, (int) ( $input['length'] ?? 5000 ) ) );
+	$context       = min( 20000, max( 0, (int) ( $input['context'] ?? 1000 ) ) );
+	$anchor        = isset( $input['anchor'] ) ? (string) $input['anchor'] : '';
+	$regex         = (bool) ( $input['regex'] ?? false );
+	$ci_raw        = $input['case_insensitive'] ?? true;
+	$ci            = true === $ci_raw || 'true' === (string) $ci_raw || '1' === (string) $ci_raw;
+	if ( isset( $input['case_sensitive'] ) ) {
+		$ci = ! (bool) ( $input['case_sensitive'] ?? false );
+	}
+
+	$anchor_offset = false;
+	if ( '' !== $anchor ) {
+		$anchor_offset = wma_find_anchor_offset( $content, $anchor, $regex, $ci );
+	}
+
+	$start = isset( $input['start'] ) ? max( 0, (int) $input['start'] ) : 0;
+	$found = false;
+
+	if ( '' !== $anchor ) {
+		if ( false === $anchor_offset ) {
+			$start = 0;
+		} else {
+			$found = true;
+			$anchor_len = $regex ? mb_strlen( preg_replace( '/' . str_replace( '/', '\\/', $anchor ) . '/' . ( $ci ? 'iu' : 'u' ), $anchor, $content ), 'UTF-8' ) : mb_strlen( $anchor, 'UTF-8' );
+			$before    = (int) floor( $context / 2 );
+			$after     = $context - $before;
+
+			$start = max( 0, $anchor_offset - $before );
+			$end   = min( mb_strlen( $content, 'UTF-8' ), $anchor_offset + $anchor_len + $after );
+			$subset_length = max( 1, min( $length, $end - $start ) );
+
+			$slice = mb_substr( $content, $start, $subset_length, 'UTF-8' );
+
+			return array(
+				'post_id'      => (int) $post->ID,
+				'type'         => (string) $post->post_type,
+				'title'        => (string) $post->post_title,
+				'content_hash' => md5( $content ),
+				'total_length' => $total_length,
+				'found'        => $found,
+				'offset'       => (int) $start,
+				'end'          => (int) ( $start + mb_strlen( $slice, 'UTF-8' ) ),
+				'content'      => $slice,
+			);
+		}
+	}
+
+	$start = max( 0, min( $start, mb_strlen( $content, 'UTF-8' ) ) );
+	$end   = min( mb_strlen( $content, 'UTF-8' ), $start + $length );
+	$slice = mb_substr( $content, $start, $end - $start, 'UTF-8' );
+
+	return array(
+		'post_id'      => (int) $post->ID,
+		'type'         => (string) $post->post_type,
+		'title'        => (string) $post->post_title,
+		'content_hash' => md5( $content ),
+		'total_length' => $total_length,
+		'found'        => ( '' === $anchor ) ? true : $found,
+		'offset'       => (int) $start,
+		'end'          => (int) $end,
+		'content'      => $slice,
+	);
+}
 
 /**
  * site/list-post-revisions — liste les versions (révisions) d'un contenu.

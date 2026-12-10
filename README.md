@@ -59,7 +59,7 @@ Support **conditionnel** : sans ACF, le connecteur ignore simplement les champs 
 
 Le retour des écritures inclut `fields_applied` (liste des champs appliqués). Les valeurs suivent les **formats de retour ACF** configurés sur le site (un champ image réglé sur « ID » renvoie un ID, sur « array » un tableau avec l'URL, etc.).
 
-## Les 20 abilities
+## Les 23 abilities
 
 Préfixe / catégorie neutre : **`site`** — identique sur tous les sites.
 
@@ -69,6 +69,9 @@ Préfixe / catégorie neutre : **`site`** — identique sur tous les sites.
 | `site/get-recent-posts` | lecture | Derniers contenus d'un type (filtre statut, 1–50) |
 | `site/search-posts` | lecture | Recherche plein texte, filtrable par type (`any` par défaut) et par statut (`post_status` : publié par défaut, non publics réservés au rôle admin) |
 | `site/get-post` | lecture | Détail d'un contenu par ID ou slug (contenu complet + `fields` ACF si actifs) |
+| `site/get-post-blocks` | lecture | **Blocs Gutenberg indexés** d'un contenu (path, type, attributes, aperçu texte/HTML) — lecture seule, avant une mise à jour partielle |
+| `site/search-post-content` | lecture | **Recherche** dans le contenu d'un item (mode `blocks` ou `raw`) — lecture seule, avec offsets et contexte |
+| `site/get-post-content-window` | lecture | **Fenêtre borne** du contenu d'un item (offset explicite ou via ancre) — évite de tout relire |
 | `site/list-post-revisions` | lecture | **Révisions** d'un contenu — historique des versions, lecture seule, droit d'édition requis (admin) |
 | `site/get-post-revision` | lecture | Détail d'une **révision** par ID (lecture seule, contenu complet), droit d'édition requis |
 | `site/get-media` | lecture | Médiathèque : URL, mime, dimensions, alt, légende, taille (pagination) |
@@ -324,6 +327,7 @@ wp-mcp-abilities/
 | **v5.7** | `wp-mcp-abilities.php` | **Post meta brute (admin-only)** : + `site/get-post-meta` (lecture, filtre optionnel par clés) et `site/update-post-meta` (création/remplacement, `null` = suppression) — réglages de plugins stockés en méta enfin accessibles (messages de confirmation CF7 `_messages`, mails `_mail`…) ; permission = comptes autorisés aux contenus non publics, clés internes du cœur refusées (filtre `wma_protected_post_meta_keys`) |
 | **v5.7.1** | `wp-mcp-abilities.php` | Fix `get-post-meta` : la méta structurée (tableaux sérialisés — CF7 `_messages`, `_mail`…) est explicitement désérialisée (`maybe_unserialize`) — l'appel interne à clé vide rendait des chaînes sérialisées brutes |
 | **v5.8** | `wp-mcp-abilities.php` | + **historique des versions** : `site/list-post-revisions` (liste des révisions avec date/auteur/extrait/length/is_autosave, paramètre `enabled`, `posts_per_page`/`order`) et `site/get-post-revision` (détail complet d'une révision par ID) — lecture seule, `edit_post` requis, pas de rollback automatique ; availability dépend du support `revisions` du post type |
+| **v5.9.0** | `wp-mcp-abilities.php` | + **lecture partielle du contenu** sans relire tout le document : `site/get-post-blocks` (arbre Gutenberg indexé, path stable, aperçu texte/HTML, count descendants, tronqué si besoin), `site/search-post-content` (recherche `blocks` ou `raw` avec offsets/contexte), `site/get-post-content-window` (tranche par offset ou par ancre) — tous en lecture seule pour un lecteur connecté (les contenus non publiés restent réservés à l'admin)
 
 ## Licence
 
