@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP MCP Abilities
  * Description: Connecteur MCP générique pour sites WordPress (ACF). Expose des tools WordPress (Abilities API) via MCP (plugin mcp-adapter) pour les agents IA (n8n, Claude, cptr, etc.). Un seul fichier, identique sur tous les sites : les types de contenus, taxonomies et descriptions sont découverts dynamiquement — aucune configuration par site.
- * Version:     5.9.1
+ * Version:     5.10.0
  * Author:      krikrak
  * License:     GPL-2.0-or-later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -16,7 +16,7 @@
  * Catégorie / préfixe des abilities : « site » — neutre, identique sur tous
  * les sites (renommable via le filtre wma_category en cas de collision).
  *
- * Abilities exposées (24) :
+ * Abilities exposées (26) :
  *  - site/list-post-types   (lecture)  Types de contenus détectés (types publics +, pour les comptes autorisés, types non publics « non_public ») : labels, descriptions (ACF), compteurs, taxonomies, champs ACF (inventaire).
  *  - site/get-recent-posts  (lecture)  Derniers contenus (inclut type + type_label).
  *  - site/search-posts      (lecture)  Recherche plein texte (multi-types, filtrable par type).
@@ -35,6 +35,8 @@
  *  - site/create-post       (écriture) Création de contenu (draft par défaut).
  *  - site/update-post       (écriture) Mise à jour (vérification optionnelle du type).
  *  - site/update-post-block (écriture) Mise à jour partielle d'un bloc Gutenberg par chemin (dry-run par défaut).
+ *  - site/restore-post-revision (écriture) Restauration sécurisée d'une révision (hash requis, dry-run par défaut).
+ *  - site/insert-post-block (écriture) Insertion de blocs Gutenberg sans réécrire tout le document (dry-run par défaut).
  *  - site/delete-post       (écriture) Suppression — post_type REQUIS (garde-fou anti-confusion).
  *  - site/set-post-terms    (écriture) Assignation de termes à un contenu.
  *  - site/get-post-meta      (lecture)  Post meta brute d'un contenu (admin) — réglages de plugins (CF7…).
@@ -235,6 +237,7 @@
  *                  sérialisés : CF7 « _messages », « _mail »…) est désormais
  *                  désérialisée explicitement (maybe_unserialize) — elle
  *                  arrivait sous forme de chaîne sérialisée.
+ *  - v5.10.0    : + site/restore-post-revision + site/insert-post-block (écritures bornées, hash obligatoire, dry-run par défaut), 26 abilities.
  *  - v5.9.1      : + site/update-post-block (première écriture par bloc :
  *                  cible par path, attrs/content/replace_text, hash obligatoire
  *                  pour verrou anti-écrasement, dry-run par défaut).
@@ -245,7 +248,7 @@ defined( 'ABSPATH' ) || exit;
 if ( defined( 'WMA_VERSION' ) ) {
 	return; // Déjà chargé : une seconde copie de ce fichier s'arrête ici.
 }
-define( 'WMA_VERSION', '5.9.1' );
+define( 'WMA_VERSION', '5.10.0' );
 
 /* -------------------------------------------------------------------------
  * Découverte automatique
@@ -1717,6 +1720,168 @@ add_action( 'wp_abilities_api_init', static function () {
 			},
 			'execute_callback'    => 'wma_exec_get_post_revision',
 			'meta'                => $meta_public( true ),
+		)
+	);
+
+	/* ---------- Ability : site/restore-post-revision (écriture) ---------- */
+
+	wp_register_ability(
+		$prefix . '/restore-post-revision',
+		array(
+			'label'               => 'Restore Post Revision',
+			'description'         => 'WRITES. Restores an existing revision into its parent content. Only versioned fields (title, content, excerpt) are restored; status, slug, taxonomy, ACF fields and Polylang links are NOT touched. Requires expected_content_hash for the current content (anti-overwrite), DRY RUN by default. Confirm with confirm=true. Safer than site/update-post for reverting an accidental destruction. ' . wma_types_description(),
+			'category'            => $prefix,
+			'input_schema'        => array(
+				'type'       => 'object',
+				'properties' => array(
+					'revision_id'         => array(
+						'type'        => 'integer',
+						'minimum'     => 1,
+						'description' => 'ID of the revision to restore (from site/list-post-revisions).',
+					),
+					'parent_id'           => array(
+						'type'        => 'integer',
+						'description' => 'Optional safety check: the revision must belong to this content ID.',
+					),
+					'post_type'           => array(
+						'type'        => 'string',
+						'enum'        => $post_types,
+						'description' => 'Optional safety check: expected content type of the parent. ' . wma_types_description(),
+					),
+					'expected_content_hash' => array(
+						'type'        => 'string',
+						'minLength'   => 1,
+						'description' => 'MD5 of the parent post_content from a read ability; required to avoid overwriting concurrent edits.',
+					),
+					'confirm'             => array(
+						'type'        => 'boolean',
+						'default'     => false,
+						'description' => 'Must be true to actually write. Defaults to false (dry run).',
+					),
+				),
+				'required' => array( 'revision_id', 'expected_content_hash' ),
+			),
+			'output_schema'       => array(
+				'type'       => 'object',
+				'properties' => array(
+					'post_id'               => array( 'type' => 'integer' ),
+					'type'                  => array( 'type' => 'string' ),
+					'title'                 => array( 'type' => 'string' ),
+					'revision_id'           => array( 'type' => 'integer' ),
+					'revision_date'        => array( 'type' => 'string' ),
+					'revision_author'      => array( 'type' => 'string' ),
+					'content_hash_before'   => array( 'type' => 'string' ),
+					'content_hash_after'    => array( 'type' => 'string' ),
+					'old_length'            => array( 'type' => 'integer' ),
+					'new_length'            => array( 'type' => 'integer' ),
+					'root_block_count_before' => array( 'type' => 'integer' ),
+					'root_block_count_after'   => array( 'type' => 'integer' ),
+					'will_change'           => array( 'type' => 'boolean' ),
+					'applied'               => array( 'type' => 'boolean' ),
+					'mode'                  => array( 'type' => 'string', 'enum' => array( 'dry_run', 'applied', 'no_change' ) ),
+					'id'                    => array( 'type' => 'integer' ),
+					'status'                => array( 'type' => 'string' ),
+					'link'                  => array( 'type' => 'string' ),
+					'edit_url'              => array( 'type' => 'string' ),
+					'new_content_hash'      => array( 'type' => 'string' ),
+					'message'               => array( 'type' => 'string' ),
+				),
+				'required' => array( 'applied', 'mode', 'post_id', 'revision_id', 'content_hash_before', 'content_hash_after' ),
+			),
+			'permission_callback' => static function ( $input = array() ) {
+				if ( ! is_user_logged_in() ) {
+					return false;
+				}
+				$rev = get_post( absint( $input['revision_id'] ?? 0 ) );
+				if ( ! $rev || ! wp_is_post_revision( $rev ) ) {
+					return false;
+				}
+				$parent_id = (int) $rev->post_parent;
+				if ( $parent_id < 1 ) {
+					return false;
+				}
+				if ( ! empty( $input['parent_id'] ) && (int) $input['parent_id'] !== $parent_id ) {
+					return false;
+				}
+				$parent = get_post( $parent_id );
+				if ( ! $parent ) {
+					return false;
+				}
+				if ( ! empty( $input['post_type'] ) && (string) $input['post_type'] !== $parent->post_type ) {
+					return false;
+				}
+				if ( wma_is_nonpublic_post( $parent ) && ! wma_can_access_nonpublic() ) {
+					return false;
+				}
+				return current_user_can( 'edit_post', $parent_id );
+			},
+			'execute_callback'    => 'wma_exec_restore_post_revision',
+			'meta'                => $meta_public( false ),
+		)
+	);
+
+	/* ---------- Ability : site/insert-post-block (écriture) ---------- */
+
+	wp_register_ability(
+		$prefix . '/insert-post-block',
+		array(
+			'label'               => 'Insert Post Block',
+			'description'         => 'WRITES. Inserts serialized Gutenberg blocks into a content without rewriting the whole document. Positions: "start", "end", or "before"/"after" an existing block path. Requires expected_content_hash. Defaults to DRY RUN unless confirm=true. Only append/insert blocks; other blocks remain untouched. ' . wma_types_description(),
+			'category'            => $prefix,
+			'input_schema'        => array(
+				'type'       => 'object',
+				'properties' => array(
+					'post_id'               => array( 'type' => 'integer', 'description' => 'Numeric post ID.' ),
+					'slug'                  => array( 'type' => 'string',  'description' => 'Post slug (used if post_id is absent).' ),
+					'content'               => array( 'type' => 'string', 'minLength' => 1, 'description' => 'Serialized Gutenberg block(s), e.g. "<!-- wp:paragraph --><p>...</p><!-- /wp:paragraph -->".' ),
+					'position'              => array( 'type' => 'string', 'enum' => array( 'start', 'end', 'before', 'after' ), 'default' => 'end', 'description' => 'Where to insert relative to the document or the anchor block.' ),
+					'path'                  => array( 'type' => 'string', 'description' => 'Target block path for "before"/"after" (e.g. "3/1/0").' ),
+					'expected_content_hash' => array( 'type' => 'string', 'minLength' => 1, 'description' => 'MD5 of post_content from a read ability.' ),
+					'confirm'               => array( 'type' => 'boolean', 'default' => false, 'description' => 'Must be true to actually write. Defaults to false (dry run).' ),
+				),
+				'required' => array( 'content', 'expected_content_hash' ),
+			),
+			'output_schema'       => array(
+				'type'       => 'object',
+				'properties' => array(
+					'success'             => array( 'type' => 'boolean' ),
+					'applied'             => array( 'type' => 'boolean' ),
+					'mode'                => array( 'type' => 'string', 'enum' => array( 'dry_run', 'applied' ) ),
+					'post_id'             => array( 'type' => 'integer' ),
+					'type'                => array( 'type' => 'string' ),
+					'title'               => array( 'type' => 'string' ),
+					'path'                => array( 'type' => 'string' ),
+					'position'            => array( 'type' => 'string' ),
+					'content_hash_before' => array( 'type' => 'string' ),
+					'content_hash_after'  => array( 'type' => 'string' ),
+					'old_text'            => array( 'type' => 'string' ),
+					'new_text'            => array( 'type' => 'string' ),
+					'old_length'          => array( 'type' => 'integer' ),
+					'new_length'          => array( 'type' => 'integer' ),
+					'id'                  => array( 'type' => 'integer' ),
+					'status'              => array( 'type' => 'string' ),
+					'link'                => array( 'type' => 'string' ),
+					'edit_url'            => array( 'type' => 'string' ),
+					'new_content_hash'    => array( 'type' => 'string' ),
+					'message'             => array( 'type' => 'string' ),
+				),
+				'required' => array( 'applied', 'mode', 'post_id', 'content_hash_before', 'content_hash_after' ),
+			),
+			'permission_callback' => static function ( $input = array() ) {
+				if ( ! is_user_logged_in() ) {
+					return false;
+				}
+				$post = wma_resolve_post_from_input( $input );
+				if ( is_wp_error( $post ) || ! $post ) {
+					return false;
+				}
+				if ( wma_is_nonpublic_post( $post ) && ! wma_can_access_nonpublic() ) {
+					return false;
+				}
+				return current_user_can( 'edit_post', (int) $post->ID );
+			},
+			'execute_callback'    => 'wma_exec_insert_post_block',
+			'meta'                => $meta_public( false ),
 		)
 	);
 
@@ -3774,6 +3939,453 @@ function wma_find_anchor_offset( string $haystack, string $anchor, bool $regex, 
 	$pos    = mb_strpos( $text, $needle, 0, 'UTF-8' );
 
 	return false === $pos ? false : (int) $pos;
+}
+
+/**
+ * site/restore-post-revision — restaure explicitement une révision dans un contenu.
+ *
+ * Contrairement à une restauration implicite, cette opération exige :
+ *  - l'id de la révision source ;
+ *  - expected_content_hash du contenu courant (anti-écrasement concurrent) ;
+ *  - confirm=true pour appliquer (DRY RUN par défaut).
+ *
+ * Seuls les champs versionnés (titre, contenu, extrait) sont restaurés ; le
+ * statut, le slug, les métadonnées, les taxonomies, les liens Polylang et
+ * les champs ACF ne sont pas touchés.
+ *
+ * @param array $input {revision_id, parent_id?, post_type?, expected_content_hash?, confirm?}
+ * @return array|WP_Error
+ */
+function wma_exec_restore_post_revision( array $input = array() ): array|WP_Error {
+	$rev_id = absint( $input['revision_id'] ?? 0 );
+	$rev    = get_post( $rev_id );
+
+	if ( ! $rev || ! wp_is_post_revision( $rev ) ) {
+		return new WP_Error( 'wma_revision_not_found', "Revision {$rev_id} not found." );
+	}
+
+	$parent_id = (int) $rev->post_parent;
+
+	if ( $parent_id < 1 ) {
+		return new WP_Error( 'wma_revision_not_found', "Revision {$rev_id} has no parent content." );
+	}
+
+	if ( ! empty( $input['parent_id'] ) && (int) $input['parent_id'] !== $parent_id ) {
+		return new WP_Error(
+			'wma_revision_parent_mismatch',
+			sprintf( 'Revision %1$d does not belong to content %2$d (it belongs to %3$d).', $rev_id, (int) $input['parent_id'], $parent_id )
+		);
+	}
+
+	$parent = get_post( $parent_id );
+
+	if ( ! $parent ) {
+		return new WP_Error( 'wma_revision_parent_mismatch', 'Parent content ' . $parent_id . ' not found.' );
+	}
+
+	$type_gate = wma_post_type_gate( $parent->post_type );
+	if ( is_wp_error( $type_gate ) ) {
+		return $type_gate;
+	}
+
+	$expected_type = (string) ( $input['post_type'] ?? '' );
+	if ( '' !== $expected_type && $expected_type !== $parent->post_type ) {
+		return new WP_Error(
+			'wma_type_mismatch',
+			sprintf(
+				'parent post %1$d ("%2$s") is of type "%3$s" (%4$s), not "%5$s".',
+				$parent_id,
+				get_the_title( $parent ),
+				$parent->post_type,
+				wma_type_label( $parent->post_type ),
+				$expected_type
+			)
+		);
+	}
+
+	if ( wma_is_nonpublic_post( $parent ) && ! wma_can_access_nonpublic() ) {
+		return new WP_Error(
+			'wma_post_forbidden',
+			'Restoring a non-public content (status: ' . $parent->post_status . ') requires the administrator role.'
+		);
+	}
+
+	if ( ! current_user_can( 'edit_post', $parent_id ) ) {
+		return new WP_Error( 'wma_post_forbidden', 'Restore requires edit permission on the parent content.' );
+	}
+
+	$expected_hash = trim( (string) ( $input['expected_content_hash'] ?? '' ) );
+	if ( '' === $expected_hash ) {
+		return new WP_Error(
+			'wma_expected_hash_required',
+			'expected_content_hash is required and must match the value returned by read abilities to prevent overwriting concurrent edits.'
+		);
+	}
+
+	$current_hash = md5( (string) $parent->post_content );
+	if ( $expected_hash !== $current_hash ) {
+		return new WP_Error(
+			'wma_stale_content',
+			sprintf(
+				'Content has changed since it was read: expected hash %1$s, current hash %2$s. Re-read before restoring.',
+				$expected_hash,
+				$current_hash
+			)
+		);
+	}
+
+	$editor = post_type_supports( (string) $parent->post_type, 'editor' );
+
+	$new_content = (string) $rev->post_content;
+	$new_content = wma_kses_content( $new_content );
+
+	$confirms = filter_var( $input['confirm'] ?? false, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE );
+	if ( null === $confirms ) {
+		$confirms = false;
+	}
+
+	$would_change = (
+		$new_content !== (string) $parent->post_content
+		|| (string) $rev->post_title !== (string) $parent->post_title
+		|| ( $editor && (string) $rev->post_excerpt !== (string) $parent->post_excerpt )
+	);
+
+	$count_before = (int) count( is_array( $parent->post_content ) ? array() : parse_blocks( (string) $parent->post_content ) );
+	$count_after  = (int) count( parse_blocks( $new_content ) );
+
+	$plan = array(
+		'post_id'               => (int) $parent->ID,
+		'type'                  => (string) $parent->post_type,
+		'title'                 => (string) $parent->post_title,
+		'revision_id'           => (int) $rev->ID,
+		'revision_date'         => $rev->post_modified ? (string) mysql2date( 'c', $rev->post_modified ) : '',
+		'revision_author'       => (string) get_the_author_meta( 'display_name', (int) $rev->post_author ),
+		'content_hash_before'   => (string) $current_hash,
+		'content_hash_after'    => (string) md5( $new_content ),
+		'old_length'            => (int) strlen( (string) $parent->post_content ),
+		'new_length'            => (int) strlen( (string) $new_content ),
+		'root_block_count_before' => (int) $count_before,
+		'root_block_count_after'   => (int) $count_after,
+		'will_change'           => (bool) $would_change,
+	);
+
+	if ( ! $confirms ) {
+		$plan['applied'] = false;
+		$plan['mode']    = 'dry_run';
+		$plan['message'] = 'Dry run: no data was written. Re-run with confirm=true after checking the proposed restore.';
+		return $plan;
+	}
+
+	if ( ! $would_change ) {
+		$plan['applied'] = false;
+		$plan['mode']    = 'no_change';
+		$plan['message'] = 'Nothing to restore: current content already matches the requested revision.';
+		return $plan;
+	}
+
+	$postarr = array(
+		'ID'         => (int) $parent->ID,
+		'post_title' => (string) $rev->post_title,
+	);
+
+	if ( $editor ) {
+		$postarr['post_content'] = $new_content;
+		$rev_excerpt = (string) $rev->post_excerpt;
+		if ( '' !== $rev_excerpt ) {
+			$postarr['post_excerpt'] = $rev_excerpt;
+		}
+	} else {
+		$postarr['post_excerpt'] = sanitize_text_field( $new_content );
+	}
+
+	$result = wp_update_post( wp_slash( $postarr ), true );
+
+	if ( is_wp_error( $result ) ) {
+		return $result;
+	}
+
+	$updated = get_post( (int) $result );
+
+	return array_merge(
+		$plan,
+		array(
+			'applied'          => true,
+			'mode'             => 'applied',
+			'success'          => true,
+			'id'               => (int) $result,
+			'status'           => $updated ? (string) $updated->post_status : '',
+			'link'             => $updated ? (string) get_permalink( $updated ) : '',
+			'edit_url'         => (string) get_edit_post_link( (int) $result, 'raw' ),
+			'new_content_hash' => $updated ? (string) md5( (string) $updated->post_content ) : (string) $plan['content_hash_after'],
+			'new_length'       => $updated ? (int) strlen( (string) $updated->post_content ) : (int) $plan['new_length'],
+			'message'          => 'Revision restored successfully.',
+		)
+	);
+}
+
+/**
+ * site/insert-post-block — insère des blocs Gutenberg sans réécrire le reste.
+ *
+ * Paramètres :
+ *  - content : chaîne sérialisée de bloc(s) Gutenberg à insérer.
+ *  - position : "start" (début de racine), "end" (fin de racine),
+ *    "before" ou "after" (combiné avec path).
+ *  - path : chemin bloc (ex : "3/1/0") requis pour before/after.
+ *  - expected_content_hash : hash actuel du contenu (obligatoire)
+ *  - confirm : true pour appliquer, sinon DRY RUN.
+ */
+function wma_exec_insert_post_block( array $input = array() ): array|WP_Error {
+	$post = wma_resolve_post_from_input( $input );
+	if ( is_wp_error( $post ) ) {
+		return $post;
+	}
+
+	$type_gate = wma_post_type_gate( $post->post_type );
+	if ( is_wp_error( $type_gate ) ) {
+		return $type_gate;
+	}
+
+	if ( wma_is_nonpublic_post( $post ) && ! wma_can_access_nonpublic() ) {
+		return new WP_Error(
+			'wma_post_forbidden',
+			'Updating non-public content (status: ' . $post->post_status . ') requires the administrator role.'
+		);
+	}
+
+	if ( ! current_user_can( 'edit_post', (int) $post->ID ) ) {
+		return new WP_Error(
+			'wma_post_forbidden',
+			'You do not have the capability to edit this post.'
+		);
+	}
+
+	if ( ! post_type_supports( (string) $post->post_type, 'editor' ) ) {
+		return new WP_Error(
+			'wma_editor_unsupported',
+			'This post type does not support the block editor; its content is not block-serialized.'
+		);
+	}
+
+	$expected_hash = trim( (string) ( $input['expected_content_hash'] ?? '' ) );
+	if ( '' === $expected_hash ) {
+		return new WP_Error(
+			'wma_expected_hash_required',
+			'expected_content_hash is required and must match the value returned by read abilities to prevent overwriting concurrent edits.'
+		);
+	}
+
+	$current_hash = md5( (string) $post->post_content );
+	if ( $current_hash !== $expected_hash ) {
+		return new WP_Error(
+			'wma_stale_content',
+			sprintf(
+				'Content has changed since it was read: expected hash %1$s, current hash %2$s. Re-read the blocks before editing.',
+				$expected_hash,
+				$current_hash
+			)
+		);
+	}
+
+	$position = (string) ( $input['position'] ?? 'end' );
+	$position = strtolower( trim( $position ) );
+	$allowed  = array( 'start', 'end', 'before', 'after' );
+	if ( ! in_array( $position, $allowed, true ) ) {
+		return new WP_Error(
+			'wma_invalid_position',
+			'"position" must be one of "start", "end", "before" or "after".'
+		);
+	}
+
+	$raw_content = trim( (string) ( $input['content'] ?? '' ) );
+	if ( '' === $raw_content ) {
+		return new WP_Error(
+			'wma_invalid_block_content',
+			'The \"content\" parameter must be a non-empty serialized Gutenberg block (or multiple blocks).'
+		);
+	}
+
+	$candidate_blocks = parse_blocks( $raw_content );
+	if ( ! is_array( $candidate_blocks ) || 0 === count( $candidate_blocks ) ) {
+		return new WP_Error(
+			'wma_invalid_block_content',
+			'Could not parse the supplied content as Gutenberg blocks. Check the serialized markup.'
+		);
+	}
+
+	// Filtrer les blocs totalement vides (null parser) sans perdre les blocs HTML valides.
+	$usable = 0;
+	foreach ( $candidate_blocks as $block ) {
+		if ( is_array( $block ) ) {
+			$usable++;
+		}
+	}
+	if ( 0 === $usable ) {
+		return new WP_Error(
+			'wma_invalid_block_content',
+			'The supplied content does not contain any valid Gutenberg block.'
+		);
+	}
+
+	$new_markup = wma_kses_content( serialize_blocks( $candidate_blocks ) );
+
+	if ( strlen( $new_markup ) > 500000 ) {
+		return new WP_Error(
+			'wma_content_too_long',
+			'The \"content\" parameter must be 500 000 characters or fewer after sanitizing.'
+		);
+	}
+
+	if ( 'before' === $position || 'after' === $position ) {
+		$path = (string) ( $input['path'] ?? '' );
+		if ( '' === trim( $path ) ) {
+			return new WP_Error(
+				'wma_missing_path',
+				'"path" is required when position is "before" or "after".'
+			);
+		}
+	}
+
+	$existing = parse_blocks( (string) $post->post_content );
+	if ( ! is_array( $existing ) ) {
+		$existing = array();
+	}
+
+	$blocks_to_insert = parse_blocks( $new_markup );
+
+	if ( 'start' === $position || 'end' === $position ) {
+		if ( 'start' === $position ) {
+			$existing = array_merge( $blocks_to_insert, $existing );
+		} else {
+			$existing = array_merge( $existing, $blocks_to_insert );
+		}
+	} elseif ( 'before' === $position || 'after' === $position ) {
+		$path_indices = wma_path_indices( (string) $input['path'] );
+		if ( is_wp_error( $path_indices ) ) {
+			return $path_indices;
+		}
+
+		if ( empty( $path_indices ) ) {
+			return new WP_Error(
+				'wma_block_not_found',
+				sprintf( 'Block not found at path "%s".', (string) $input['path'] )
+			);
+		}
+
+		$target = wma_get_block_by_path( $existing, $path_indices );
+		if ( ! is_array( $target ) ) {
+			return new WP_Error(
+				'wma_block_not_found',
+				sprintf( 'Block not found at path "%s".', (string) $input['path'] )
+			);
+		}
+
+		$parent_indices = array_slice( $path_indices, 0, -1 );
+		$child_index    = (int) end( $path_indices );
+
+		// Résolution de la liste parente par référence.
+		$parent_list = null;
+		if ( empty( $parent_indices ) ) {
+			$parent_list = &$existing;
+		} else {
+			$cur = &$existing;
+			$valid = true;
+			foreach ( $parent_indices as $idx ) {
+				if ( ! isset( $cur[ $idx ]['innerBlocks'] ) || ! is_array( $cur[ $idx ]['innerBlocks'] ) ) {
+					$valid = false;
+					break;
+				}
+				$cur = &$cur[ $idx ]['innerBlocks'];
+			}
+			if ( ! $valid || ! is_array( $cur ) ) {
+				return new WP_Error(
+					'wma_block_not_found',
+					sprintf( 'Block parent not found at path "%s".', (string) $input['path'] )
+				);
+			}
+			$parent_list = &$cur;
+		}
+
+		if ( ! isset( $parent_list[ $child_index ] ) ) {
+			return new WP_Error(
+				'wma_block_not_found',
+				sprintf( 'Block not found at path "%s".', (string) $input['path'] )
+			);
+		}
+
+		$insert_at = 'before' === $position ? $child_index : $child_index + 1;
+		array_splice( $parent_list, $insert_at, 0, array_values( $blocks_to_insert ) );
+	}
+
+	$new_content = serialize_blocks( $existing );
+
+	if ( $new_content === (string) $post->post_content ) {
+		return new WP_Error(
+			'wma_insert_no_change',
+			'The calculated insertion is identical to the current content.'
+		);
+	}
+
+	$confirm = filter_var( $input['confirm'] ?? false, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE );
+	if ( null === $confirm ) {
+		$confirm = false;
+	}
+
+	$old_text = trim( (string) preg_replace( '/\s+/u', ' ', wp_strip_all_tags( (string) $post->post_content ) ) );
+	$new_text = trim( (string) preg_replace( '/\s+/u', ' ', wp_strip_all_tags( $new_content ) ) );
+
+	$preview_limit = 1000;
+	$plan = array(
+		'post_id'             => (int) $post->ID,
+		'type'                => (string) $post->post_type,
+		'title'               => (string) $post->post_title,
+		'path'                => isset( $input['path'] ) ? (string) $input['path'] : 'root',
+		'position'            => $position,
+		'content_hash_before' => $current_hash,
+		'content_hash_after'  => md5( $new_content ),
+		'old_text'            => mb_strlen( $old_text ) > $preview_limit ? ( mb_substr( $old_text, 0, $preview_limit ) . '…' ) : $old_text,
+		'new_text'            => mb_strlen( $new_text ) > $preview_limit ? ( mb_substr( $new_text, 0, $preview_limit ) . '…' ) : $new_text,
+		'old_length'          => strlen( (string) $post->post_content ),
+		'new_length'          => strlen( $new_content ),
+	);
+
+	if ( ! $confirm ) {
+		$plan['applied'] = false;
+		$plan['mode']    = 'dry_run';
+		$plan['message'] = 'Dry run: no data was written. Re-run with confirm=true after checking the proposed insertion.';
+		return $plan;
+	}
+
+	$result = wp_update_post(
+		wp_slash(
+			array(
+				'ID'           => (int) $post->ID,
+				'post_content' => $new_content,
+			)
+		),
+		true
+	);
+
+	if ( is_wp_error( $result ) ) {
+		return $result;
+	}
+
+	$updated = get_post( (int) $result );
+
+	return array_merge(
+		$plan,
+		array(
+			'applied'          => true,
+			'mode'             => 'applied',
+			'success'          => true,
+			'id'               => (int) $result,
+			'status'           => $updated ? (string) $updated->post_status : '',
+			'link'             => $updated ? (string) get_permalink( $updated ) : '',
+			'edit_url'         => (string) get_edit_post_link( (int) $result, 'raw' ),
+			'new_content_hash' => $updated ? (string) md5( (string) $updated->post_content ) : (string) $plan['content_hash_after'],
+			'new_length'       => $updated ? (int) strlen( (string) $updated->post_content ) : (int) $plan['new_length'],
+			'message'          => 'Block(s) inserted successfully.',
+		)
+	);
 }
 
 /**
