@@ -333,6 +333,7 @@ wp-mcp-abilities/
 | **v5.9.0** | `wp-mcp-abilities.php` | + **lecture partielle du contenu** sans relire tout le document : `site/get-post-blocks` (arbre Gutenberg indexé, path stable, aperçu texte/HTML, count descendants, tronqué si besoin), `site/search-post-content` (recherche `blocks` ou `raw` avec offsets/contexte), `site/get-post-content-window` (tranche par offset ou par ancre) — tous en lecture seule pour un lecteur connecté (les contenus non publiés restent réservés à l'admin)
 | **v5.9.1** | `wp-mcp-abilities.php` | + **écriture partielle par bloc** : `site/update-post-block` (cible par `path`, `attrs`/`content`/`replace_text`, `expected_content_hash` obligatoire, dry-run par défaut, `confirm=true` pour appliquer) — verrou anti-écrasement concurrent et `replace_text` exactement une occurrence
 | **v5.10.0** | `wp-mcp-abilities.php` | + **restauration et insertion bornées** : `site/restore-post-revision`, `site/insert-post-block` — hash obligatoire, dry-run par défaut (26 abilities)
+| **v5.10.1** | `wp-mcp-abilities.php` | Fix schémas d'entrée des 3 abilities révisions (`list-post-revisions`, `get-post-revision`, `restore-post-revision`) : l'entrée `enum` du champ `post_type` référençait `$post_types`, variable qui n'existe plus depuis v5.6.1 (enums retirées au profit du garde-fou d'exécution `wma_post_type_gate`) — warning PHP à chaque chargement ; l'enum est supprimée, le contrôle `post_type` reste effectué à l'exécution |
 
 ## Licence
 

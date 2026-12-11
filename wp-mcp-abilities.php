@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP MCP Abilities
  * Description: Connecteur MCP générique pour sites WordPress (ACF). Expose des tools WordPress (Abilities API) via MCP (plugin mcp-adapter) pour les agents IA (n8n, Claude, cptr, etc.). Un seul fichier, identique sur tous les sites : les types de contenus, taxonomies et descriptions sont découverts dynamiquement — aucune configuration par site.
- * Version:     5.10.0
+ * Version:     5.10.1
  * Author:      krikrak
  * License:     GPL-2.0-or-later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -237,6 +237,7 @@
  *                  sérialisés : CF7 « _messages », « _mail »…) est désormais
  *                  désérialisée explicitement (maybe_unserialize) — elle
  *                  arrivait sous forme de chaîne sérialisée.
+ *  - v5.10.1    : fix schema input : « enum => $post_types » indéfini (warning PHP à chaque chargement, depuis v5.8) sur list/get/restore-post-revisions — la clé enum est retirée, le contrôle post_type reste effectué à l'exécution (garde-fou).
  *  - v5.10.0    : + site/restore-post-revision + site/insert-post-block (écritures bornées, hash obligatoire, dry-run par défaut), 26 abilities.
  *  - v5.9.1      : + site/update-post-block (première écriture par bloc :
  *                  cible par path, attrs/content/replace_text, hash obligatoire
@@ -248,7 +249,7 @@ defined( 'ABSPATH' ) || exit;
 if ( defined( 'WMA_VERSION' ) ) {
 	return; // Déjà chargé : une seconde copie de ce fichier s'arrête ici.
 }
-define( 'WMA_VERSION', '5.10.0' );
+define( 'WMA_VERSION', '5.10.1' );
 
 /* -------------------------------------------------------------------------
  * Découverte automatique
@@ -1582,7 +1583,6 @@ add_action( 'wp_abilities_api_init', static function () {
 					),
 					'post_type' => array(
 						'type'        => 'string',
-						'enum'        => $post_types,
 						'description' => 'Optional safety check: expected content type of the parent. ' . wma_types_description(),
 					),
 					'limit'     => array(
@@ -1670,7 +1670,6 @@ add_action( 'wp_abilities_api_init', static function () {
 					),
 					'post_type'   => array(
 						'type'        => 'string',
-						'enum'        => $post_types,
 						'description' => 'Optional safety check: expected content type of the parent. ' . wma_types_description(),
 					),
 				),
@@ -1745,7 +1744,6 @@ add_action( 'wp_abilities_api_init', static function () {
 					),
 					'post_type'           => array(
 						'type'        => 'string',
-						'enum'        => $post_types,
 						'description' => 'Optional safety check: expected content type of the parent. ' . wma_types_description(),
 					),
 					'expected_content_hash' => array(
